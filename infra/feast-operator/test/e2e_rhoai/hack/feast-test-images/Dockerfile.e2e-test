@@ -1,0 +1,104 @@
+# syntax=docker/dockerfile:1.7
+# Combined Feast e2e image (module-operator + feast-operator).
+# No Go toolchain needed at test time — binaries are precompiled here.
+#
+# Build contexts (required):
+#   module   = feast-module-operator repo root
+#   operator = feast/infra/feast-operator
+# Default context = this directory (run-combined.sh).
+#
+# Example:
+#   docker buildx build \
+#     --build-context module=../../../path/to/feast-module-operator \
+#     --build-context operator=../../.. \
+#     -t quay.io/opendatahub/feast-tests:latest \
+#     -f Dockerfile.e2e-test .
+#
+# Runtime:
+#   -testTier=Smoke|Tier1|FeatureStore
+#   FEAST_TEST=module-operator|module-upgrade-pre|module-upgrade-post|operator-e2e|operator-e2e-rhoai
+
+FROM golang:1.26 AS module-builder
+WORKDIR /src
+COPY --from=module go.mod go.sum ./
+RUN go mod download
+COPY --from=module . .
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go test -c -tags=e2e -count=1 -o /feast-e2e.test ./test/e2e/ && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go test -c -tags=e2e -count=1 -o /feast-e2e-upgrade-pre.test ./test/e2e/upgrade/pre/ && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go test -c -tags=e2e -count=1 -o /feast-e2e-upgrade-post.test ./test/e2e/upgrade/post/
+
+FROM golang:1.26 AS operator-builder
+WORKDIR /src
+COPY --from=operator go.mod go.sum ./
+RUN go mod download
+COPY --from=operator . .
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go test -c -count=1 -o /feast-operator-e2e.test ./test/e2e/ && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go test -c -count=1 -o /feast-operator-e2e-rhoai.test ./test/e2e_rhoai/
+
+FROM registry.k8s.io/kubectl:v1.30.14 AS kubectl
+
+FROM registry.access.redhat.com/ubi9/ubi-minimal:latest
+
+# kubectl is the pinned client used by every suite. oc is required by the
+# notebook tests (whoami, token, API server, ingress domain). ubi-minimal
+# already ships coreutils-single (mktemp, tee, sleep); installing the full
+# coreutils package conflicts with it. pip, papermill, and jupyter run
+# inside NOTEBOOK_IMAGE, not in this image.
+COPY --from=kubectl /bin/kubectl /usr/local/bin/kubectl
+RUN microdnf install -y wget tar gzip bash sed && \
+    wget -O /tmp/openshift-client-linux.tar.gz \
+      https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/stable/openshift-client-linux.tar.gz && \
+    tar -xzf /tmp/openshift-client-linux.tar.gz -C /usr/local/bin oc && \
+    rm -f /tmp/openshift-client-linux.tar.gz && \
+    microdnf clean all && \
+    test -x /usr/local/bin/oc && \
+    test -x /usr/local/bin/kubectl && \
+    command -v bash && command -v mktemp && command -v sed && command -v tee && command -v sleep && \
+    oc version --client && \
+    kubectl version --client
+
+# Module suite assets + binaries (FindProjectRoot expects go.mod here).
+WORKDIR /feast-module-operator
+COPY --from=module go.mod go.sum ./
+COPY --from=module config/manifests ./config/manifests
+COPY --from=module-builder /feast-e2e.test /usr/local/bin/feast-e2e
+COPY --from=module-builder /feast-e2e-upgrade-pre.test /usr/local/bin/feast-e2e-upgrade-pre
+COPY --from=module-builder /feast-e2e-upgrade-post.test /usr/local/bin/feast-e2e-upgrade-post
+
+# Operator suite assets + binaries (relative test/testdata paths).
+# operator-e2e-rhoai covers feast pre/post upgrade + notebook suites.
+WORKDIR /feast-operator
+COPY --from=operator go.mod go.sum ./
+COPY --from=operator test ./test
+COPY --from=operator-builder /feast-operator-e2e.test /usr/local/bin/feast-operator-e2e
+COPY --from=operator-builder /feast-operator-e2e-rhoai.test /usr/local/bin/feast-operator-e2e-rhoai
+
+COPY run-combined.sh /usr/local/bin/run-test.sh
+COPY run-combined.sh /usr/local/bin/run-tests.sh
+RUN chmod 755 /usr/local/bin/run-test.sh /usr/local/bin/run-tests.sh \
+    /usr/local/bin/oc /usr/local/bin/kubectl \
+    /usr/local/bin/feast-e2e \
+    /usr/local/bin/feast-e2e-upgrade-pre \
+    /usr/local/bin/feast-e2e-upgrade-post \
+    /usr/local/bin/feast-operator-e2e \
+    /usr/local/bin/feast-operator-e2e-rhoai
+
+# NOTEBOOK_IMAGE and FEAST_VERSION change often. The workflow_dispatch inputs
+# notebook_image and feast_version override these defaults. The build does not pull
+# the notebook image. PIP_INDEX_URL and PIP_TRUSTED_HOST stay unset.
+# A runtime env file overrides these.
+ARG NOTEBOOK_IMAGE=quay.io/rhoai/odh-workbench-jupyter-datascience-cpu-py312-rhel9:rhoai-3.7-ea.1
+ARG FEAST_VERSION=0.69.0+rhaiv.1
+ARG APPLICATIONS_NAMESPACE=redhat-ods-applications
+ENV NOTEBOOK_IMAGE=${NOTEBOOK_IMAGE} \
+    FEAST_VERSION=${FEAST_VERSION} \
+    APPLICATIONS_NAMESPACE=${APPLICATIONS_NAMESPACE}
+
+WORKDIR /
+ENTRYPOINT ["/usr/local/bin/run-test.sh"]
+CMD ["-test.v"]
