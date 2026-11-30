@@ -73,6 +73,10 @@ lint-python: ## Lint Python code
 	uv run ruff format --check sdk/python/feast/ sdk/python/tests/
 	uv run bash -c "cd sdk/python && mypy feast"
 
+# Manifest lint profile registry: defines lint-manifests/<profile> targets
+# and the aggregate lint-manifests target (GNU Make).
+include scripts/lint-manifests.mk
+
 # New combined target
 precommit-check: format-python lint-python ## Run all precommit checks
 	@echo "✅ All precommit checks passed"
