@@ -55,11 +55,12 @@ if [ -n "$sarif_dir" ]; then
   mkdir -p -- "$sarif_dir" || die "cannot create the SARIF output directory"
 fi
 
+text='' report='' render_err='' lint_err=''
+trap 'rm -f -- "$text" "$report" "$render_err" "$lint_err" 2>/dev/null || printf "%s\n" "kube-linter: WARNING: report cleanup failed"' EXIT
 text="$(mktemp "${TMPDIR:-/tmp}/kube-linter.XXXXXX")" || die "cannot create temporary report"
 report="$(mktemp "${TMPDIR:-/tmp}/kube-linter.XXXXXX")" || die "cannot create temporary report"
 render_err="$(mktemp "${TMPDIR:-/tmp}/kube-linter.XXXXXX")" || die "cannot create temporary report"
 lint_err="$(mktemp "${TMPDIR:-/tmp}/kube-linter.XXXXXX")" || die "cannot create temporary report"
-trap 'rm -f -- "$text" "$report" "$render_err" "$lint_err" 2>/dev/null || printf "%s\n" "kube-linter: WARNING: report cleanup failed"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 

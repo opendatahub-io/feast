@@ -4,6 +4,7 @@ on:
   push:
     branches: [master]
     paths:
+      - 'Makefile'
       - 'infra/feast-operator/config/**'
       - '.kube-linter.yaml'
       - 'scripts/lint-manifests.sh'
@@ -11,6 +12,7 @@ on:
       - '.github/workflows/kube-linter.yml'
   pull_request:
     paths:
+      - 'Makefile'
       - 'infra/feast-operator/config/**'
       - '.kube-linter.yaml'
       - 'scripts/lint-manifests.sh'
@@ -33,14 +35,21 @@ jobs:
       # the others.
       fail-fast: false
       matrix:
-        profile: [odh, rhoai]
+        # fail-on-findings is a string on purpose: GitHub expressions
+        # treat the boolean false as falsy, so an `|| 'true'` fallback
+        # would turn a documented false back into 'true'.
+        include:
+          - profile: odh
+            fail-on-findings: 'true'
+          - profile: rhoai
+            fail-on-findings: 'true'
     permissions:
       contents: read
       security-events: write
     env:
       # Findings fail CI by default. To make one matrix entry advisory,
-      # add `fail-on-findings: false` to it in the matrix list above.
-      KUBE_LINTER_FAIL_ON_FINDINGS: "${{ matrix.fail-on-findings || 'true' }}"
+      # set `fail-on-findings: 'false'` on it in matrix.include above.
+      KUBE_LINTER_FAIL_ON_FINDINGS: "${{ matrix.fail-on-findings }}"
     steps:
       # actions/checkout v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

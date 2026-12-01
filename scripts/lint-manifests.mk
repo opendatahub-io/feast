@@ -11,13 +11,13 @@
 # with "No rule to make target" instead of linting nothing.
 #
 # Per-profile failure level: findings fail by default. To make one
-# profile advisory (findings warn; operational errors still fail), set a
-# target-specific variable next to its target, with the rationale and
-# re-arm path (delete the override line; tracking issue) in a comment:
+# profile advisory (findings warn; operational errors still fail), set an
+# exported target-specific variable next to its target, with the rationale
+# and re-arm path (delete the override line; tracking issue) in a comment:
 #
 #     # Vendored manifests; fixes are upstream (tracked in ISSUE-1).
 #     # Re-arm: delete the override line.
-#     # lint-manifests/vendored-rhai: KUBE_LINTER_FAIL_ON_FINDINGS = false
+#     # lint-manifests/vendored-rhai: export KUBE_LINTER_FAIL_ON_FINDINGS = false
 
 LINT_PROFILES := odh rhoai
 
