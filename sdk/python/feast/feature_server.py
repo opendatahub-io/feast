@@ -528,7 +528,6 @@ def get_app(
     - `/push`: Push features to the feature store
     - `/write-to-online-store`: Write to the online store
     - `/health`: Liveness check (process up; no registry I/O)
-    - `/health/ready`: Readiness check (registry reachable via list_projects)
     - `/materialize`: Materialize features
     - `/materialize-incremental`: Materialize features incrementally
     - `/chat`: Chat UI
@@ -613,13 +612,8 @@ def get_app(
                 "Failed to refresh feature registry during server startup/TTL cycle",
                 exc_info=True,
             )
-        try:
-            vs_registry.refresh()
-        except Exception:
-            logger.warning(
-                "Failed to refresh vector store registry during server startup/TTL cycle",
-                exc_info=True,
-            )
+        # VectorStoreRegistry.refresh() already logs and keeps the previous cache.
+        vs_registry.refresh()
 
         if registry_ttl_sec:
             nonlocal active_timer
@@ -1023,14 +1017,6 @@ def get_app(
         if store is not None:
             return Response(status_code=status.HTTP_200_OK)
         return Response(status_code=status.HTTP_503_SERVICE_UNAVAILABLE)
-
-    @app.get("/health/ready")
-    async def health_ready():
-        try:
-            store.registry.list_projects(allow_cache=True)
-            return Response(status_code=status.HTTP_200_OK)
-        except Exception:
-            return Response(status_code=status.HTTP_503_SERVICE_UNAVAILABLE)
 
     @app.post("/chat")
     async def chat(request: ChatRequest):
