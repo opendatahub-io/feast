@@ -71,11 +71,13 @@ jobs:
           kubectl config use-context kind-$KIND_CLUSTER
           echo "kind context is switched to cluster kind-$KIND_CLUSTER"
 
-      - name: Run E2E tests
+      - name: Run global Data Registry permission matrix
+        run: make -C infra/feast-operator test-global-registry-e2e
+
+      - name: Run remaining E2E tests
         run: |
-          # Run the e2e tests
           cd infra/feast-operator/
-          make test-e2e
+          make test-e2e E2E_GINKGO_ARGS='-ginkgo.label-filter=!global-registry'
 
       - name: Run Previous version tests
         run: |

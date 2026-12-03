@@ -127,7 +127,13 @@ setup-test: envtest ## Download envtest binaries (etcd, kube-apiserver) required
 # Utilize Kind or modify the e2e tests to load the image locally, enabling compatibility with other vendors.
 .PHONY: test-e2e  # Run the e2e tests against a Kind k8s instance that is spun up.
 test-e2e:
-	go test -timeout 60m ./test/e2e/ -v -ginkgo.v
+	go test -timeout 60m ./test/e2e/ -v -ginkgo.v $(E2E_GINKGO_ARGS)
+
+# Requires a disposable cluster: the matrix creates its own Auth API fixture
+# and singleton backend. Fail if isolation checks would otherwise skip it.
+.PHONY: test-global-registry-e2e
+test-global-registry-e2e:
+	FEAST_GLOBAL_REGISTRY_E2E_REQUIRED=true go test -timeout 20m ./test/e2e/ -v -ginkgo.v -ginkgo.label-filter=global-registry $(E2E_GINKGO_ARGS)
 
 .PHONY: test-upgrade  # Run the upgrade tests against a Kind k8s instance that is spun up.
 test-upgrade:
