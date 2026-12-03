@@ -18,11 +18,25 @@ package e2e
 
 import (
 	"fmt"
+	"os"
 	"testing"
 
+	"github.com/feast-dev/feast/infra/feast-operator/test/utils"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
+
+var _ = BeforeSuite(func() {
+	if _, isRunOnOpenShiftCI := os.LookupEnv("RUN_ON_OPENSHIFT_CI"); !isRunOnOpenShiftCI {
+		utils.DeployOperatorFromCode("/test/e2e", false)
+	}
+})
+
+var _ = AfterSuite(func() {
+	if _, isRunOnOpenShiftCI := os.LookupEnv("RUN_ON_OPENSHIFT_CI"); !isRunOnOpenShiftCI {
+		utils.DeleteOperatorDeployment("/test/e2e")
+	}
+})
 
 // Run e2e tests using the Ginkgo runner.
 func TestE2E(t *testing.T) {
