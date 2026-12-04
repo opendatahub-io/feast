@@ -1,0 +1,78 @@
+name: kube-linter
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'Makefile'
+      - 'infra/feast-operator/config/**'
+      - '.kube-linter.yaml'
+      - 'scripts/lint-manifests.sh'
+      - 'scripts/lint-manifests.mk'
+      - '.github/workflows/kube-linter.yml'
+  pull_request:
+    paths:
+      - 'Makefile'
+      - 'infra/feast-operator/config/**'
+      - '.kube-linter.yaml'
+      - 'scripts/lint-manifests.sh'
+      - 'scripts/lint-manifests.mk'
+      - '.github/workflows/kube-linter.yml'
+  workflow_dispatch: {}
+
+concurrency:
+  group: kube-linter-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  kube-linter:
+    runs-on: ubuntu-latest
+    strategy:
+      # Every profile reports its own status; one failure does not cancel
+      # the others.
+      fail-fast: false
+      matrix:
+        # fail-on-findings is a string on purpose: GitHub expressions
+        # treat the boolean false as falsy, so an `|| 'true'` fallback
+        # would turn a documented false back into 'true'.
+        include:
+          - profile: odh
+            fail-on-findings: 'true'
+          - profile: rhoai
+            fail-on-findings: 'true'
+    permissions:
+      contents: read
+      security-events: write
+    env:
+      # Findings fail CI by default. To make one matrix entry advisory,
+      # set `fail-on-findings: 'false'` on it in matrix.include above.
+      KUBE_LINTER_FAIL_ON_FINDINGS: "${{ matrix.fail-on-findings }}"
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          # Cone mode: directories only; root files (Makefile,
+          # .kube-linter.yaml) are included automatically.
+          sparse-checkout: |
+            infra/feast-operator/config
+            scripts
+      # actions/setup-go v6.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.26.x'
+      - name: Lint manifests
+        id: lint
+        env:
+          KUBE_LINTER_SARIF_DIR: ${{ runner.temp }}/kube-linter
+        run: make lint-manifests/${{ matrix.profile }}
+      - name: Upload kube-linter SARIF
+        # Fork pull requests cannot grant security-events: write, so the
+        # upload is limited to runs from this repository.
+        if: ${{ !cancelled() && steps.lint.outputs.sarif-ready == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: ${{ runner.temp }}/kube-linter
