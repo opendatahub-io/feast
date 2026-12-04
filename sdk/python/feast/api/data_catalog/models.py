@@ -351,6 +351,7 @@ class SearchResult(BaseModel):
     type: str
     namespace: list[str] = Field(min_length=1, max_length=1)
     name: str
+    display_name: str
     description: str | None = None
     properties: dict[str, str] = Field(default_factory=dict)
     score: int = 0
