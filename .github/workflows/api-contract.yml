@@ -46,6 +46,7 @@ jobs:
       crd-exclude-globs: >-
         infra/feast-operator/bundle/manifests/feast.dev_featurestores.yaml
         infra/feast-operator/dist/*.yaml
+        infra/feast-operator/test/e2e/testdata/global_registry_auth_crd.yaml
       baseline-refs: 41c4f6aa584a24db99792245743d33da51a8b27c  # feast-module-operator ODH pin  # pragma: allowlist secret
       yq-version: "4.45.1"
       mode: enforce

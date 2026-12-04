@@ -18,7 +18,6 @@ package e2e
 
 import (
 	"fmt"
-	"os"
 
 	"github.com/feast-dev/feast/infra/feast-operator/test/utils"
 	. "github.com/onsi/ginkgo/v2"
@@ -26,7 +25,6 @@ import (
 )
 
 var _ = Describe("controller", Ordered, func() {
-	_, isRunOnOpenShiftCI := os.LookupEnv("RUN_ON_OPENSHIFT_CI")
 	featureStoreName := "simple-feast-setup"
 	feastResourceName := utils.FeastPrefix + featureStoreName
 	feastK8sResourceNames := []string{
@@ -51,18 +49,12 @@ var _ = Describe("controller", Ordered, func() {
 	runTestApplyAndMaterializeFunc := utils.RunTestApplyAndMaterializeFunc("/test/e2e", namespace, "credit-scoring", utils.FeastPrefix+"credit-scoring")
 
 	BeforeAll(func() {
-		if !isRunOnOpenShiftCI {
-			utils.DeployOperatorFromCode("/test/e2e", false)
-		}
 		By(fmt.Sprintf("Creating test namespace: %s", namespace))
 		err := utils.CreateNamespace(namespace, "/test/e2e")
 		Expect(err).ToNot(HaveOccurred(), fmt.Sprintf("failed to create namespace %s", namespace))
 	})
 
 	AfterAll(func() {
-		if !isRunOnOpenShiftCI {
-			utils.DeleteOperatorDeployment("/test/e2e")
-		}
 		By(fmt.Sprintf("Deleting test namespace: %s", namespace))
 		err := utils.DeleteNamespace(namespace, "/test/e2e")
 		Expect(err).ToNot(HaveOccurred(), fmt.Sprintf("failed to delete namespace %s", namespace))

@@ -157,6 +157,56 @@ The `connections:use` pseudo-resource is no longer granted by the Data Registry
 admin role. Access to Kubernetes Secrets or Data Connect Hub data remains governed
 by their separate permissions.
 
+## Global registry projects
+
+An administrator can enroll multiple projects in the shared Data Registry by
+setting a Namespace label to the literal string `"true"`:
+
+```sh
+PROJECT=shared-data
+oc label namespace "$PROJECT" \
+  "opendatahub.io/global-data-registry-project=true" --overwrite
+```
+
+The Namespace's name identifies the project and its API path. The label is an
+enrollment flag; it does not select another namespace or deploy a backend per
+project. The singleton backend must be enabled in its designated namespace.
+
+For each enrolled, non-terminating project, the operator reconciles viewer and
+discovery grants for `Auth.allowedGroups` and `Auth.adminGroups`, and admin grants
+for `Auth.adminGroups`. These grants do not include Secret access.
+
+The discovery grant is a namespaced Role with `get` on the `namespaces`
+resource, restricted to the enrolled project's name. The Dashboard BFF can
+fall back from listing core Namespaces to the OpenShift Projects API ([BFF
+behavior](https://github.com/opendatahub-io/odh-dashboard/blob/2072077b3e0a543e4bb64b906481be2b9b2db7ea/packages/data-registry/bff/README.md)).
+OpenShift filters the project list using a project-scoped `get namespaces`
+authorization check with the project name as both the Namespace and resource
+name ([OpenShift reviewer](https://github.com/openshift/openshift-apiserver/blob/bcfcb015fdb7b195ea1ccb3e9f710520ab5843d5/pkg/project/auth/reviewer.go)).
+The discovery Role enables that selector visibility without granting a raw
+cluster-wide Namespace list or access to other resources in the project.
+
+To withdraw enrollment, set the label to `"false"` or remove it:
+
+```sh
+oc label namespace "$PROJECT" \
+  "opendatahub.io/global-data-registry-project=false" --overwrite
+# Alternatively, remove the label:
+oc label namespace "$PROJECT" opendatahub.io/global-data-registry-project-
+```
+
+Both operations remove only operator-managed global grants. Administrator-owned
+curator bindings and registry metadata remain. Values are case-sensitive:
+`"True"`, an empty value, and namespace-name values are invalid, withdraw managed
+grants, and produce a reconciliation error. When using YAML, quote `"true"` and
+`"false"`, because Kubernetes label values must be strings.
+
+Development builds previously required the label value to equal the Namespace's
+name. When updating from one of those builds, rerun the enrollment command with
+`--overwrite` for each intended global project. The new controller does not
+accept the old name-valued labels; managed access is withdrawn until they are
+replaced with `"true"`.
+
 ---
 
 ## TLS architecture
