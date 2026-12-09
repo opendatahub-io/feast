@@ -78,7 +78,7 @@ func (feast *FeastServices) validateDataRegistryNamespace() error {
 	); err != nil {
 		return fmt.Errorf("failed to read namespace %q for data-registry label check: %w", nsName, err)
 	}
-	if !namespaceDesignatedForDataRegistry(ns) {
+	if !IsDataRegistryNamespace(ns) {
 		return fmt.Errorf(
 			"namespace %q is not designated for the data registry "+
 				"(missing required label %s=true or %s=true); "+
@@ -90,14 +90,16 @@ func (feast *FeastServices) validateDataRegistryNamespace() error {
 	return nil
 }
 
-func namespaceDesignatedForDataRegistry(ns *corev1.Namespace) bool {
-	if ns == nil || ns.Labels == nil {
+// IsDataRegistryNamespace reports whether the platform designated a namespace
+// to host the singleton Data Registry backend.
+func IsDataRegistryNamespace(ns *corev1.Namespace) bool {
+	if ns == nil {
 		return false
 	}
-	if ns.Labels[DataRegistryNamespaceLabel] == "true" {
+	if ns.GetLabels()[DataRegistryNamespaceLabel] == "true" {
 		return true
 	}
-	return ns.Labels[DataRegistryPlatformNamespaceLabel] == "true"
+	return ns.GetLabels()[DataRegistryPlatformNamespaceLabel] == "true"
 }
 
 // IsDataRegistryCREnabled reports whether the CR carries the canonical data-registry annotation.
