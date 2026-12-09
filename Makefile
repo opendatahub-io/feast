@@ -179,9 +179,13 @@ benchmark-python-local: ## Run integration + benchmark tests for Python (local d
 
 ##@ Tests
 
+# Number of pytest-xdist workers for test-python-unit. Override it for small
+# machines, e.g. `make test-python-unit PYTEST_UNIT_WORKERS=4`.
+PYTEST_UNIT_WORKERS ?= 8
+
 test-python-unit: ## Run Python unit tests (use pattern=<pattern> to filter tests, e.g., pattern=milvus, pattern=test_online_retrieval.py, pattern=test_online_retrieval.py::test_get_online_features_milvus)
 	# --no-sync: CI installs via hashed uv pip sync first; re-sync can downgrade protobuf.
-	uv run --no-sync python -m pytest -n 8 --color=yes $(if $(pattern),-k "$(pattern)") \
+	uv run --no-sync python -m pytest -n $(PYTEST_UNIT_WORKERS) --color=yes $(if $(pattern),-k "$(pattern)") \
 		-m "not data_registry_contract" \
 		--ignore=sdk/python/tests/unit/api/data_catalog/test_contract_instances.py \
 		--cov=feast \

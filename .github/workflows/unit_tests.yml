@@ -97,6 +97,11 @@ jobs:
             export RAY_DISABLE_RUNTIME_ENV_HOOK=1
             export PYTHONDONTWRITEBYTECODE=1
             echo "Applied macOS workarounds for Python ${{ matrix.python-version }}"
+
+            # The macOS runner has 3 CPUs and 7 GB of RAM. Each xdist worker
+            # imports and collects the whole unit test tree (about 1.1 GB peak),
+            # so 8 workers run out of memory and fight over the CPUs.
+            export PYTEST_UNIT_WORKERS=4
           fi
 
           make test-python-unit
