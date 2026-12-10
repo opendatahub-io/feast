@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+import os
 import tempfile
 import threading
 
@@ -319,6 +320,7 @@ def test_properties_cannot_overwrite_reserved_tags(sqlite_registry):
 
 def _threaded_sqlite_registry():
     _fd, registry_path = tempfile.mkstemp()
+    os.close(_fd)
     registry = SqlRegistry(
         SqlRegistryConfig(
             registry_type="sql",
@@ -428,6 +430,68 @@ def test_concurrent_create_same_volume_is_created_and_409():
         assert again.json()["error"]["type"] == "AlreadyExistsException"
     finally:
         registry.teardown()
+
+
+def test_concurrent_create_same_volume_one_winner_under_contention():
+    """Several writers racing the first insert must leave exactly one row.
+
+    A lost project update has to roll the dataset insert back. If SQLite
+    commits that nested insert anyway, every caller observes the row and
+    reports 409, including the writer that stored it.
+    """
+    from feast.api.data_catalog.catalog_assets import insert_catalog_dataset
+    from feast.api.data_catalog.errors import AlreadyExistsException
+
+    writers = 8
+    for _round in range(5):
+        registry, _path = _threaded_sqlite_registry()
+        try:
+            client = _client(registry)
+            _ensure_collection(client)
+            barrier = threading.Barrier(writers)
+            outcomes: list[str] = []
+            errors: list[BaseException] = []
+
+            def worker(location: str) -> None:
+                barrier.wait()
+                try:
+                    insert_catalog_dataset(
+                        registry,
+                        rhai_ns=NS,
+                        collection=COL,
+                        resource_name=VOL,
+                        display_name=VOL,
+                        location=location,
+                        tags={
+                            "asset_type": "volume",
+                            "format": "documents",
+                            "owner": "test-user",
+                        },
+                    )
+                    outcomes.append("created")
+                except AlreadyExistsException:
+                    outcomes.append("409")
+                except BaseException as exc:
+                    errors.append(exc)
+
+            threads = [
+                threading.Thread(target=worker, args=(f"s3://bucket/{i}/",))
+                for i in range(writers)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=30)
+                assert not thread.is_alive()
+
+            assert not errors, errors
+            assert outcomes.count("created") == 1, outcomes
+            assert outcomes.count("409") == writers - 1, outcomes
+            listed = client.get(f"/v1/{NS}/namespaces/{COL}/volumes")
+            assert listed.status_code == 200
+            assert len(listed.json()["volumes"]) == 1
+        finally:
+            registry.teardown()
 
 
 def test_timestamps_populated_on_create(sqlite_registry):

@@ -17,6 +17,7 @@
 import os
 import tempfile
 import threading
+import time
 
 import pytest
 from fastapi import FastAPI
@@ -24,7 +25,11 @@ from fastapi.testclient import TestClient
 from sqlalchemy.pool import NullPool
 
 from feast.api.data_catalog.assets import get_asset_router
-from feast.api.data_catalog.catalog_assets import insert_catalog_dataset
+from feast.api.data_catalog.catalog_assets import (
+    get_catalog_dataset,
+    insert_catalog_dataset,
+    replace_catalog_dataset,
+)
 from feast.api.data_catalog.catalog_utils import (
     CATALOG_PROJECT,
     DEFAULT_COLLECTION,
@@ -33,7 +38,13 @@ from feast.api.data_catalog.catalog_utils import (
     unscoped_name,
 )
 from feast.api.data_catalog.config import CATALOG_CONFIG_ENDPOINTS, get_config_router
-from feast.api.data_catalog.errors import register_error_handlers
+from feast.api.data_catalog.errors import (
+    NoSuchAssetException,
+    NoSuchNamespaceException,
+    NoSuchTableException,
+    NoSuchVolumeException,
+    register_error_handlers,
+)
 from feast.api.data_catalog.generic_tables import get_generic_table_router
 from feast.api.data_catalog.namespaces import get_namespace_router
 from feast.api.data_catalog.volumes import get_volume_router
@@ -55,6 +66,7 @@ if os.environ.get("FEAST_CATALOG_TEST_POSTGRES_URL"):
 @pytest.fixture
 def sqlite_registry():
     _fd, registry_path = tempfile.mkstemp()
+    os.close(_fd)
     registry = SqlRegistry(
         SqlRegistryConfig(
             registry_type="sql",
@@ -94,6 +106,7 @@ def _threaded_registry(engine: str = "sqlite") -> SqlRegistry:
             None,
         )
     _fd, registry_path = tempfile.mkstemp()
+    os.close(_fd)
     return SqlRegistry(
         SqlRegistryConfig(
             registry_type="sql",
@@ -619,18 +632,6 @@ def _create_asset(client: TestClient, kind: str, collection: str, display: str):
     )
 
 
-def _patch_asset(client: TestClient, kind: str, collection: str, display: str):
-    if kind == "table":
-        return client.patch(
-            f"/v1/{NS}/namespaces/{collection}/generic-tables/{display}",
-            json={"description": "stale-write"},
-        )
-    return client.patch(
-        f"/v1/{NS}/namespaces/{collection}/volumes/{display}",
-        json={"description": "stale-write"},
-    )
-
-
 @pytest.mark.parametrize("engine", _ENGINES)
 @pytest.mark.parametrize("kind", ["table", "volume"])
 def test_create_interleaved_with_rename_does_not_resurrect_old(
@@ -638,9 +639,11 @@ def test_create_interleaved_with_rename_does_not_resurrect_old(
 ):
     """Pause create after it starts, let rename finish, then resume create.
 
-    Either serial order is valid: create commits first and rename moves the
-    new asset, or rename commits first and create against the old name is
-    rejected. Old must not reappear, and the display name has at most one row.
+    The paused call is in-process. Starlette's TestClient drives the app from
+    an anyio portal, and calling it on a second thread while this thread waits
+    on the yield event deadlocks under the macOS pytest-xdist load. Rename
+    still goes through HTTP on this thread. Rename commits before the create
+    writes, so the create must miss the old collection and must not resurrect it.
     """
     registry = _threaded_registry(engine)
     try:
@@ -661,13 +664,40 @@ def test_create_interleaved_with_rename_does_not_resurrect_old(
         result: dict[str, object] = {}
 
         def worker() -> None:
-            response = _create_asset(_client(registry), kind, COL, display)
-            result["status"] = response.status_code
-            result["body"] = response.json()
+            try:
+                insert_catalog_dataset(
+                    registry,
+                    rhai_ns=NS,
+                    collection=COL,
+                    resource_name=display,
+                    display_name=display,
+                    location="",
+                    tags={
+                        "asset_type": "table" if kind == "table" else "volume",
+                        "format": "parquet" if kind == "table" else "documents",
+                        "owner": "uw",
+                    },
+                )
+            except NoSuchNamespaceException as exc:
+                result["status"] = exc.http_status
+                result["body"] = {"error": {"type": exc.error_type}}
+            except Exception as exc:
+                result["error"] = exc
+            else:
+                result["status"] = 201
 
         thread = threading.Thread(target=worker)
         thread.start()
-        assert started.wait(timeout=30)
+        deadline = time.monotonic() + 30
+        while not started.is_set() and time.monotonic() < deadline:
+            if result.get("error") is not None:
+                break
+            started.wait(timeout=0.05)
+        error = result.get("error")
+        if not started.is_set() and isinstance(error, Exception):
+            thread.join(timeout=5)
+            raise error
+        assert started.is_set(), "create did not reach the write yield point"
         renamed = client.post(
             f"/v1/{NS}/namespaces/{COL}/rename",
             json={"newNamespace": ["renamed"]},
@@ -724,15 +754,27 @@ def test_stale_patch_does_not_recreate_old_name(engine, kind, monkeypatch):
             yield_point,
         )
         result: dict[str, object] = {}
+        dataset = get_catalog_dataset(registry, NS, COL, display)
+        assert dataset is not None
+        dataset.description = "stale-write"
 
         def worker() -> None:
-            response = _patch_asset(_client(registry), kind, COL, display)
-            result["status"] = response.status_code
-            result["body"] = response.json()
+            try:
+                replace_catalog_dataset(registry, dataset)
+            except (
+                NoSuchNamespaceException,
+                NoSuchAssetException,
+                NoSuchTableException,
+                NoSuchVolumeException,
+            ) as exc:
+                result["status"] = exc.http_status
+                result["body"] = {"error": {"type": exc.error_type}}
+            else:
+                result["status"] = 200
 
         thread = threading.Thread(target=worker)
         thread.start()
-        assert started.wait(timeout=30)
+        assert started.wait(timeout=30), "patch did not reach the write yield point"
         renamed = client.post(
             f"/v1/{NS}/namespaces/{COL}/rename",
             json={"newNamespace": ["renamed"]},
