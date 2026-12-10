@@ -2438,7 +2438,10 @@ class SqlRegistry(CachingRegistry):
         connection so callers can SELECT other tables in the same transaction.
 
         SQLite: ``FOR UPDATE`` is a no-op; this path retries on CAS miss.
-        ``BEGIN IMMEDIATE`` is not used yet (optional later for sqlite writers).
+        A deferred transaction does not start until the first DML statement, so
+        a SAVEPOINT opened by the mutator commits on release and survives the
+        CAS rollback. ``BEGIN IMMEDIATE`` starts the writer transaction first.
+        Reads stay deferred and do not take a reserved lock.
         """
         from feast.utils import _utc_now
 
@@ -2452,7 +2455,10 @@ class SqlRegistry(CachingRegistry):
             try:
                 with self.write_engine.begin() as conn:
                     if dialect == "sqlite":
-                        conn.execute(text("PRAGMA busy_timeout=30000"))
+                        # Timeout before the lock, then a real transaction so a
+                        # nested catalog insert rolls back with a lost CAS.
+                        conn.exec_driver_sql("PRAGMA busy_timeout=30000")
+                        conn.exec_driver_sql("BEGIN IMMEDIATE")
                     row = conn.execute(select(projects).where(where_row)).first()
                     if row is None:
                         if not create_if_missing:
