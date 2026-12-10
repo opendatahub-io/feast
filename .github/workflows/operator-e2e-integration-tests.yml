@@ -37,10 +37,34 @@ jobs:
 
     env:
       KIND_CLUSTER: "operator-e2e-cluster"
+      IMAGE_BUILD_DIR: /tmp/feast-image-builds
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      # Build the operator and feast images in the background, at the same time
+      # as each other and as the setup steps below. "Wait for image builds"
+      # waits for them, and "Run E2E tests" tells the tests not to build them
+      # again. The image names must match the ones DeployOperatorFromCode uses.
+      - name: Start image builds
+        run: |
+          mkdir -p "$IMAGE_BUILD_DIR"
+          cd infra/feast-operator
+          # Each build writes its output to a log file, so this step does not
+          # wait for it, and writes its exit code to a .rc file when it ends.
+          (
+            set +e
+            make docker-build IMG=localhost/feast-operator:v0.0.1
+            echo $? > "$IMAGE_BUILD_DIR/operator.rc.tmp"
+            mv "$IMAGE_BUILD_DIR/operator.rc.tmp" "$IMAGE_BUILD_DIR/operator.rc"
+          ) > "$IMAGE_BUILD_DIR/operator.log" 2>&1 < /dev/null &
+          (
+            set +e
+            make feast-ci-dev-docker-img
+            echo $? > "$IMAGE_BUILD_DIR/feast.rc.tmp"
+            mv "$IMAGE_BUILD_DIR/feast.rc.tmp" "$IMAGE_BUILD_DIR/feast.rc"
+          ) > "$IMAGE_BUILD_DIR/feast.log" 2>&1 < /dev/null &
 
       - name: Free Disk Space (Ubuntu)
         uses: jlumbroso/free-disk-space@v1.3.1
@@ -75,7 +99,27 @@ jobs:
           kubectl config use-context kind-$KIND_CLUSTER
           echo "kind context is switched to cluster kind-$KIND_CLUSTER"
 
+      - name: Wait for image builds
+        timeout-minutes: 20
+        run: |
+          for image in operator feast; do
+            while [ ! -f "$IMAGE_BUILD_DIR/$image.rc" ]; do
+              sleep 5
+            done
+            echo "::group::$image image build log"
+            cat "$IMAGE_BUILD_DIR/$image.log"
+            echo "::endgroup::"
+            rc=$(cat "$IMAGE_BUILD_DIR/$image.rc")
+            if [ "$rc" != "0" ]; then
+              echo "::error::The $image image build failed with exit code $rc"
+              exit 1
+            fi
+          done
+
       - name: Run E2E tests
+        env:
+          # The images were built by "Start image builds".
+          E2E_IMAGES_PREBUILT: "true"
         run: |
           # Run the e2e tests
           cd infra/feast-operator/
