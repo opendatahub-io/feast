@@ -35,11 +35,28 @@ const (
 	listCommand              = "list"
 )
 
-// dynamically checks if all conditions of custom resource featurestore are in "Ready" state.
-func checkIfFeatureStoreCustomResourceConditionsInReady(featureStoreName, namespace string) error {
-	// Wait 10 seconds to lets the feature store status update
-	time.Sleep(1 * time.Minute)
+// featureStoreReadyPollInterval is how often the FeatureStore status is checked while waiting for it to be ready.
+const featureStoreReadyPollInterval = 5 * time.Second
 
+// checkIfFeatureStoreCustomResourceConditionsInReady polls until all conditions of the
+// featurestore custom resource are "True", or until Timeout passes.
+func checkIfFeatureStoreCustomResourceConditionsInReady(featureStoreName, namespace string) error {
+	deadline := time.Now().Add(Timeout)
+	for {
+		err := featureStoreCustomResourceConditionsReady(featureStoreName, namespace)
+		if err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out after %s waiting for FeatureStore=%s to be ready: %w", Timeout, featureStoreName, err)
+		}
+		time.Sleep(featureStoreReadyPollInterval)
+	}
+}
+
+// featureStoreCustomResourceConditionsReady checks once if the featurestore has status
+// conditions and all of them are "True".
+func featureStoreCustomResourceConditionsReady(featureStoreName, namespace string) error {
 	cmd := exec.Command("kubectl", "get", FeatureStoreResourceName, featureStoreName, "-n", namespace, "-o", "json")
 
 	var out bytes.Buffer
@@ -56,6 +73,11 @@ func checkIfFeatureStoreCustomResourceConditionsInReady(featureStoreName, namesp
 	var resource feastdevv1.FeatureStore
 	if err := json.Unmarshal(out.Bytes(), &resource); err != nil {
 		return fmt.Errorf("failed to parse the resource JSON. Error: %v", err)
+	}
+
+	// The operator has not written a status yet.
+	if len(resource.Status.Conditions) == 0 {
+		return fmt.Errorf(" FeatureStore=%s has no status conditions yet", featureStoreName)
 	}
 
 	// Validate all conditions
@@ -714,18 +736,25 @@ func DeployOperatorFromCode(testDir string, skipBuilds bool) {
 		var feastLocalImage = "localhost/feastdev/feature-server:dev"
 
 		if !skipBuilds {
-			By("building the manager(Operator) image")
-			cmd = exec.Command("make", "docker-build", fmt.Sprintf("IMG=%s", projectimage))
-			_, err = Run(cmd, testDir)
-			ExpectWithOffset(1, err).NotTo(HaveOccurred())
+			// CI builds both images in the background while it sets up the
+			// runner and the kind cluster, and then sets
+			// E2E_IMAGES_PREBUILT=true. The images must have the names above.
+			if os.Getenv("E2E_IMAGES_PREBUILT") == "true" {
+				By("using the prebuilt manager(Operator) and feast images")
+			} else {
+				By("building the manager(Operator) image")
+				cmd = exec.Command("make", "docker-build", fmt.Sprintf("IMG=%s", projectimage))
+				_, err = Run(cmd, testDir)
+				ExpectWithOffset(1, err).NotTo(HaveOccurred())
+
+				By("building the feast image")
+				cmd = exec.Command("make", "feast-ci-dev-docker-img")
+				_, err = Run(cmd, testDir)
+				ExpectWithOffset(1, err).NotTo(HaveOccurred())
+			}
 
 			By("loading the the manager(Operator) image on Kind")
 			err = LoadImageToKindClusterWithName(projectimage, testDir)
-			ExpectWithOffset(1, err).NotTo(HaveOccurred())
-
-			By("building the feast image")
-			cmd = exec.Command("make", "feast-ci-dev-docker-img")
-			_, err = Run(cmd, testDir)
 			ExpectWithOffset(1, err).NotTo(HaveOccurred())
 
 			By("Tag the local feast image for the integration tests")
@@ -825,12 +854,31 @@ func CreateNamespace(namespace string, testDir string) error {
 	return nil
 }
 
-// DeleteNamespace - Delete the namespace for tests
+// DeleteNamespace deletes a test namespace and waits until it is gone.
+//
+// Some feast servers do not stop on SIGTERM, so their pods only stop after
+// the 30 second shutdown grace period, and a plain namespace delete waits for
+// that. Once the namespace is being deleted, no new pods can be created in it,
+// so its pods are force-deleted to skip the wait.
 func DeleteNamespace(namespace string, testDir string) error {
-	cmd := exec.Command("kubectl", "delete", "ns", namespace, "--timeout=180s")
+	cmd := exec.Command("kubectl", "delete", "ns", namespace, "--wait=false")
 	output, err := Run(cmd, testDir)
 	if err != nil {
 		return fmt.Errorf("failed to delete namespace %s: %v\nOutput: %s", namespace, err, output)
+	}
+
+	cmd = exec.Command("kubectl", "delete", "pods", "--all", "-n", namespace,
+		"--grace-period=0", "--force", "--ignore-not-found")
+	if output, err := Run(cmd, testDir); err != nil {
+		// Not fatal: the wait below still lets the pods stop on their own.
+		_, _ = fmt.Fprintf(GinkgoWriter, "failed to force-delete pods in namespace %s: %v\nOutput: %s\n",
+			namespace, err, output)
+	}
+
+	cmd = exec.Command("kubectl", "wait", "--for=delete", "namespace/"+namespace, "--timeout=180s")
+	output, err = Run(cmd, testDir)
+	if err != nil {
+		return fmt.Errorf("namespace %s was not deleted: %v\nOutput: %s", namespace, err, output)
 	}
 	return nil
 }

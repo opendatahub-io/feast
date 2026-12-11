@@ -18,6 +18,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # E2E and upgrade share one kind cluster: the upgrade tests skip the image
+  # build and reuse the operator and feast images that the E2E tests load into
+  # kind. The previous-version tests build nothing, so they run in a separate
+  # job on their own runner and cluster, at the same time as this one.
   operator-e2e-tests:
     timeout-minutes: 40
     if:
@@ -33,6 +37,157 @@ jobs:
 
     env:
       KIND_CLUSTER: "operator-e2e-cluster"
+      IMAGE_BUILD_DIR: /tmp/feast-image-builds
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # Build the operator and feast images in the background, at the same time
+      # as each other and as the setup steps below. "Wait for image builds"
+      # waits for them, and "Run E2E tests" tells the tests not to build them
+      # again. The image names must match the ones DeployOperatorFromCode uses.
+      - name: Start image builds
+        run: |
+          mkdir -p "$IMAGE_BUILD_DIR"
+          cd infra/feast-operator
+          # Each build writes its output to a log file, so this step does not
+          # wait for it, and writes its exit code to a .rc file when it ends.
+          (
+            set +e
+            make docker-build IMG=localhost/feast-operator:v0.0.1
+            echo $? > "$IMAGE_BUILD_DIR/operator.rc.tmp"
+            mv "$IMAGE_BUILD_DIR/operator.rc.tmp" "$IMAGE_BUILD_DIR/operator.rc"
+          ) > "$IMAGE_BUILD_DIR/operator.log" 2>&1 < /dev/null &
+          (
+            set +e
+            make feast-ci-dev-docker-img
+            echo $? > "$IMAGE_BUILD_DIR/feast.rc.tmp"
+            mv "$IMAGE_BUILD_DIR/feast.rc.tmp" "$IMAGE_BUILD_DIR/feast.rc"
+          ) > "$IMAGE_BUILD_DIR/feast.log" 2>&1 < /dev/null &
+
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: false
+          swap-storage: false
+          tool-cache: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: 1.26.0
+
+      - name: Create KIND cluster
+        run: |
+          cat <<EOF | kind create cluster --name $KIND_CLUSTER --wait 10m --config=-
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+            - role: control-plane
+              extraMounts:
+                - hostPath: /mnt/kind
+                  containerPath: /var/lib/containerd
+          EOF
+
+      - name: Set up kubernetes context
+        run: |
+          kubectl config use-context kind-$KIND_CLUSTER
+          echo "kind context is switched to cluster kind-$KIND_CLUSTER"
+
+      - name: Wait for image builds
+        timeout-minutes: 20
+        run: |
+          for image in operator feast; do
+            while [ ! -f "$IMAGE_BUILD_DIR/$image.rc" ]; do
+              sleep 5
+            done
+            echo "::group::$image image build log"
+            cat "$IMAGE_BUILD_DIR/$image.log"
+            echo "::endgroup::"
+            rc=$(cat "$IMAGE_BUILD_DIR/$image.rc")
+            if [ "$rc" != "0" ]; then
+              echo "::error::The $image image build failed with exit code $rc"
+              exit 1
+            fi
+          done
+
+      - name: Run E2E tests
+        env:
+          # The images were built by "Start image builds".
+          E2E_IMAGES_PREBUILT: "true"
+        run: |
+          # Run the e2e tests
+          cd infra/feast-operator/
+          make test-e2e
+
+      - name: Clean up docker images
+        if: always()
+        run: |
+          docker images --format '{{.Repository}}:{{.Tag}}' | grep 'feast' | xargs -r docker rmi -f
+          docker system prune -a -f
+
+      - name: Run Upgrade tests
+        run: |
+          # Run the upgrade tests
+          cd infra/feast-operator/
+          make test-upgrade
+
+      - name: Debug KIND Cluster when there is a failure
+        if: failure()
+        run: |
+          echo "=== FeatureStore CRs and conditions ==="
+          kubectl get featurestores.feast.dev --all-namespaces -o yaml || true
+          echo ""
+          echo "=== Pods ==="
+          kubectl get pods --all-namespaces -o wide
+          echo ""
+          echo "=== Pod details for non-Running pods ==="
+          for ns in $(kubectl get ns -o jsonpath='{.items[*].metadata.name}'); do
+            for pod in $(kubectl get pods -n "$ns" --field-selector='status.phase!=Running' -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+              echo "--- Pod $ns/$pod ---"
+              kubectl describe pod "$pod" -n "$ns" 2>/dev/null | tail -30
+              echo "--- Logs ---"
+              kubectl logs "$pod" -n "$ns" --all-containers --tail=50 2>/dev/null || true
+            done
+          done
+          echo ""
+          echo "=== Operator logs ==="
+          kubectl logs -n feast-operator-system deploy/feast-operator-controller-manager --tail=100 2>/dev/null || true
+          echo ""
+          echo "=== Cluster RBAC for feast ==="
+          kubectl get clusterroles,clusterrolebindings -o name | grep feast || true
+          echo ""
+          echo "=== Events ==="
+          kubectl get events --all-namespaces --sort-by='.lastTimestamp' | tail -50
+          echo ""
+          echo "=== Nodes ==="
+          kubectl describe nodes
+
+      - name: Clean up
+        if: always()
+        run: |
+          # Delete the KIND cluster after tests
+          kind delete cluster --name kind-$KIND_CLUSTER
+  operator-previous-version-tests:
+    timeout-minutes: 40
+    if:
+      ((github.event.action == 'labeled' && (github.event.label.name == 'approved' || github.event.label.name == 'lgtm' || github.event.label.name == 'ok-to-test')) ||
+      (github.event.action != 'labeled' && (contains(github.event.pull_request.labels.*.name, 'ok-to-test') || contains(github.event.pull_request.labels.*.name, 'approved') || contains(github.event.pull_request.labels.*.name, 'lgtm')))) &&
+      (github.repository == 'feast-dev/feast' || github.repository == 'opendatahub-io/feast')
+    runs-on: ubuntu-latest
+
+    services:
+      kind:
+        # Specify the Kubernetes version
+        image: kindest/node:v1.30.6
+
+    env:
+      KIND_CLUSTER: "operator-previous-version-cluster"
 
     steps:
       - name: Checkout code
@@ -71,29 +226,11 @@ jobs:
           kubectl config use-context kind-$KIND_CLUSTER
           echo "kind context is switched to cluster kind-$KIND_CLUSTER"
 
-      - name: Run E2E tests
-        run: |
-          # Run the e2e tests
-          cd infra/feast-operator/
-          make test-e2e
-
       - name: Run Previous version tests
         run: |
           # Run the previous version tests
           cd infra/feast-operator/
           make test-previous-version
-
-      - name: Clean up docker images
-        if: always()
-        run: |
-          docker images --format '{{.Repository}}:{{.Tag}}' | grep 'feast' | xargs -r docker rmi -f
-          docker system prune -a -f
-
-      - name: Run Upgrade tests
-        run: |
-          # Run the upgrade tests
-          cd infra/feast-operator/
-          make test-upgrade
 
       - name: Debug KIND Cluster when there is a failure
         if: failure()

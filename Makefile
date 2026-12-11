@@ -179,9 +179,13 @@ benchmark-python-local: ## Run integration + benchmark tests for Python (local d
 
 ##@ Tests
 
+# Number of pytest-xdist workers for test-python-unit. Override it for small
+# machines, e.g. `make test-python-unit PYTEST_UNIT_WORKERS=4`.
+PYTEST_UNIT_WORKERS ?= 8
+
 test-python-unit: ## Run Python unit tests (use pattern=<pattern> to filter tests, e.g., pattern=milvus, pattern=test_online_retrieval.py, pattern=test_online_retrieval.py::test_get_online_features_milvus)
 	# --no-sync: CI installs via hashed uv pip sync first; re-sync can downgrade protobuf.
-	uv run --no-sync python -m pytest -n 8 --color=yes $(if $(pattern),-k "$(pattern)") \
+	uv run --no-sync python -m pytest -n $(PYTEST_UNIT_WORKERS) --color=yes $(if $(pattern),-k "$(pattern)") \
 		-m "not data_registry_contract" \
 		--ignore=sdk/python/tests/unit/api/data_catalog/test_contract_instances.py \
 		--cov=feast \
@@ -229,10 +233,12 @@ test-python-integration-parallel: ## Run integration tests with enhanced paralle
 		--timeout=300 --tb=short -v \
 		--integration --color=yes --durations=20
 
+# -n logical starts one worker per logical CPU. -n auto counts only physical
+# cores, which gives 2 workers on the 4-vCPU GitHub Ubuntu runner.
 test-python-integration-local: ## Run Python integration tests (local dev mode)
 	FEAST_IS_LOCAL_TEST=True \
 	FEAST_LOCAL_ONLINE_CONTAINER=True \
-	uv run --no-sync python -m pytest --tb=short -v -n auto --color=yes --integration --durations=10 --timeout=1200 --timeout_method=thread --dist loadgroup \
+	uv run --no-sync python -m pytest --tb=short -v -n logical --color=yes --integration --durations=10 --timeout=1200 --timeout_method=thread --dist loadgroup \
 		-k "not test_lambda_materialization and not test_snowflake_materialization" \
 		-m "not rbac_remote_integration_test and not ray_offline_stores_only" \
 		--ignore=sdk/python/tests/component/ray \
@@ -240,9 +246,12 @@ test-python-integration-local: ## Run Python integration tests (local dev mode)
 		--log-cli-level=INFO -s \
 		sdk/python/tests
 
+# FEAST_SHARED_KEYCLOAK=1: the main pytest process starts one Keycloak for the
+# whole run, so the OIDC tests spread across all workers instead of one.
 test-python-integration-rbac-remote: ## Run Python remote RBAC integration tests
 	FEAST_IS_LOCAL_TEST=True \
 	FEAST_LOCAL_ONLINE_CONTAINER=True \
+	FEAST_SHARED_KEYCLOAK=1 \
 	uv run --no-sync python -m pytest --tb=short -v -n 8 --color=yes --integration --durations=10 --timeout=1200 --timeout_method=thread --dist loadgroup \
 		-k "not test_lambda_materialization and not test_snowflake_materialization" \
 		-m "rbac_remote_integration_test and not ray_offline_stores_only" \

@@ -16,6 +16,14 @@ from tests.utils.http_server import check_port_open
 
 PROJECT_NAME = "feast_test_project"
 
+KEYCLOAK_IMAGE = "quay.io/keycloak/keycloak:24.0.1"
+
+# Set FEAST_SHARED_KEYCLOAK=1 to make the main pytest process start one
+# Keycloak for the whole run (see tests/conftest.py). It then puts the URL in
+# SHARED_KEYCLOAK_URL_ENV, which the pytest-xdist workers inherit.
+SHARED_KEYCLOAK_ENV = "FEAST_SHARED_KEYCLOAK"
+SHARED_KEYCLOAK_URL_ENV = "FEAST_TEST_SHARED_KEYCLOAK_URL"
+
 
 def include_auth_config(file_path, auth_config: str):
     with open(file_path, "r") as file:
@@ -284,3 +292,17 @@ def setup_permissions_on_keycloak(keycloak_admin: KeycloakAdmin):
         "credentials": [{"value": "password", "type": "password", "temporary": False}],
     }
     keycloak_admin.create_user(no_roles_user)
+
+
+def start_keycloak_container():
+    """Start a Keycloak container with the test client, roles and users."""
+    from testcontainers.keycloak import KeycloakContainer
+
+    container = KeycloakContainer(KEYCLOAK_IMAGE)
+    container.start()
+    try:
+        setup_permissions_on_keycloak(container.get_client())
+    except Exception:
+        container.stop()
+        raise
+    return container

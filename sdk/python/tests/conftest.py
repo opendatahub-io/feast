@@ -162,6 +162,39 @@ def pytest_configure(config):
         "markers",
         "ray_offline_stores_only: mark tests that currently only work with Ray offline store",
     )
+    _start_shared_keycloak(config)
+
+
+# Keycloak started by the main pytest process, when FEAST_SHARED_KEYCLOAK=1.
+_shared_keycloak_container = None
+
+
+def _start_shared_keycloak(config):
+    """Start one Keycloak for the whole run, owned by the main pytest process.
+
+    The pytest-xdist workers inherit its URL through the environment, so the
+    tests that need Keycloak can run on any worker. It stays up until every
+    worker is done, and pytest_unconfigure stops it.
+    """
+    global _shared_keycloak_container
+    from tests.utils.auth_permissions_util import (
+        SHARED_KEYCLOAK_ENV,
+        SHARED_KEYCLOAK_URL_ENV,
+        start_keycloak_container,
+    )
+
+    # Workers inherit the URL; only the main process starts Keycloak.
+    if os.environ.get(SHARED_KEYCLOAK_ENV) != "1" or hasattr(config, "workerinput"):
+        return
+    _shared_keycloak_container = start_keycloak_container()
+    os.environ[SHARED_KEYCLOAK_URL_ENV] = _shared_keycloak_container.get_url()
+
+
+def pytest_unconfigure(config):
+    global _shared_keycloak_container
+    if _shared_keycloak_container is not None:
+        _shared_keycloak_container.stop()
+        _shared_keycloak_container = None
 
 
 def pytest_addoption(parser):
