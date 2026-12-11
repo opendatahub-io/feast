@@ -16,13 +16,15 @@
 Centralized Prometheus metrics for the Feast feature server.
 
 All metrics are defined here to provide a single source of truth.
-Instrumentation is **opt-in**: metric recording is gated behind a
-``_config`` object whose flags are only set when
-``start_metrics_server()`` is called (i.e. when the feature server is
+Most instrumentation is **opt-in**: metric recording is gated behind a
+``_config`` object whose flags are set when
+``start_metrics_server()`` is called (for example, when the feature server is
 started with ``--metrics`` or ``metrics.enabled: true`` in the YAML).
+Data Registry request metrics use separate ASGI middleware that is installed
+only when ``DATA_REGISTRY_ENABLED=true``.
 
-Each metric category can be individually toggled via the ``metrics``
-sub-block in ``feature_store.yaml``.  When disabled, helpers
+The standard feature-server metric categories can be individually toggled via
+the ``metrics`` sub-block in ``feature_store.yaml``. When disabled, their helpers
 short-circuit with a fast attribute check and do zero work.
 
 Multiprocess support
@@ -194,6 +196,27 @@ request_latency = Histogram(
     "Latency of requests to the Feast feature server in seconds",
     ["endpoint", "feature_count", "feature_view_count"],
     buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
+)
+
+# ---------------------------------------------------------------------------
+# Data Registry HTTP request metrics
+# ---------------------------------------------------------------------------
+data_registry_http_requests_total = Counter(
+    "feast_data_registry_http_requests_total",
+    "Total number of HTTP requests to the Feast Data Registry",
+    ["method", "route", "status_class"],
+)
+data_registry_http_request_duration_seconds = Histogram(
+    "feast_data_registry_http_request_duration_seconds",
+    "Duration of HTTP requests to the Feast Data Registry in seconds",
+    ["method", "route", "status_class"],
+    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
+)
+data_registry_http_requests_in_flight = Gauge(
+    "feast_data_registry_http_requests_in_flight",
+    "Number of HTTP requests currently being handled by the Feast Data Registry",
+    ["method"],
+    multiprocess_mode="livesum",
 )
 
 # ---------------------------------------------------------------------------
