@@ -1,11 +1,13 @@
 import json
 import logging
 import re
+import time
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from feast import FeatureStore
 from feast.api.registry.rest import register_all_routes
@@ -31,6 +33,79 @@ from feast.utils import _make_dual_stack_socket, _utc_now
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
+
+_STANDARD_HTTP_METHODS = frozenset(
+    {"CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "TRACE"}
+)
+
+
+def _matched_route_template(scope: Scope) -> str:
+    """Return FastAPI's matched route template, or a bounded fallback label."""
+    route = scope.get("route")
+    if route is None:
+        return "unmatched"
+    return (
+        getattr(route, "path_format", None)
+        or getattr(route, "path", None)
+        or "unmatched"
+    )
+
+
+class DataRegistryRequestMetricsMiddleware:
+    """Record request rate, duration, and concurrency for Data Registry HTTP."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+        from feast.metrics import (
+            data_registry_http_request_duration_seconds,
+            data_registry_http_requests_in_flight,
+            data_registry_http_requests_total,
+        )
+
+        self.request_duration = data_registry_http_request_duration_seconds
+        self.requests_in_flight = data_registry_http_requests_in_flight
+        self.requests_total = data_registry_http_requests_total
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request_method = scope.get("method", "UNKNOWN").upper()
+        method = request_method if request_method in _STANDARD_HTTP_METHODS else "OTHER"
+        started_at = time.perf_counter()
+        status_code = 500
+        self.requests_in_flight.labels(method=method).inc()
+
+        async def send_with_status(message: Message) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_status)
+        finally:
+            # FastAPI populates scope["route"] while dispatching. Read it after
+            # the downstream app has routed the request; included routers may
+            # not appear as concrete paths in app.router.routes beforehand.
+            route = _matched_route_template(scope)
+            labels = {
+                "method": method,
+                "route": route,
+                "status_class": f"{status_code // 100}xx",
+            }
+            try:
+                self.requests_total.labels(**labels).inc()
+                self.request_duration.labels(**labels).observe(
+                    time.perf_counter() - started_at
+                )
+            except Exception:
+                logger.debug(
+                    "Failed to record Data Registry request metrics", exc_info=True
+                )
+            finally:
+                self.requests_in_flight.labels(method=method).dec()
 
 
 class RestRegistryServer:
@@ -292,7 +367,8 @@ class RestRegistryServer:
 
         When ``DATA_REGISTRY_ENABLED=true``, starts ``/metrics`` on port 8000 so
         the in-cluster ServiceMonitor can scrape directly (bypasses
-        kube-rbac-proxy). Exports standard ``feast_feature_server_*`` metrics.
+        kube-rbac-proxy). Exports existing resource metrics and Data Registry
+        HTTP request metrics.
 
         No-op when ``DATA_REGISTRY_ENABLED`` is not ``"true"``.
         """
@@ -300,6 +376,8 @@ class RestRegistryServer:
 
         if os.environ.get("DATA_REGISTRY_ENABLED", "").lower() != "true":
             return
+
+        self.app.add_middleware(DataRegistryRequestMetricsMiddleware)
 
         from feast.metrics import start_metrics_server
 
