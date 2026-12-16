@@ -120,7 +120,7 @@ func runGlobalRegistryPermissionMatrix(ctx SpecContext) {
 	kubectl("label", "namespace", globalRegistryBackend, services.DataRegistryNamespaceLabel+"=true")
 	DeferCleanup(func() {
 		deleteKubectlResourceWithTimeout(kubectlFeatureStoreCleanupTimeout, "featurestore", services.DataRegistryCRName, "-n", globalRegistryBackend, "--ignore-not-found=true", "--timeout=180s")
-		deleteKubectlResourceWithTimeout(kubectlFeatureStoreCleanupTimeout, "configmap", capabilities.ConfigMapName, "-n", utils.FeastControllerNamespace, "--ignore-not-found=true", "--timeout=180s")
+		deleteKubectlResourceWithTimeout(kubectlFeatureStoreCleanupTimeout, "configmap", capabilities.ConfigMapName, "-n", utils.FeastControllerNamespace, "--ignore-not-found=true", "--wait=false")
 	})
 	f.setCapability("true")
 	f.installBackend()
