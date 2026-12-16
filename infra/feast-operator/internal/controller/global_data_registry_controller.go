@@ -886,6 +886,7 @@ func (r *GlobalDataRegistryReconciler) SetupWithManager(mgr ctrl.Manager) error 
 	})
 	owned := predicate.NewPredicateFuncs(isGlobalRegistryOwned)
 	bldr := ctrl.NewControllerManagedBy(mgr).
+		Named("global-data-registry").
 		For(&feastdevv1.FeatureStore{}, builder.WithPredicates(globalRegistryFeatureStorePredicate())).
 		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapSelectedNamespace)).
 		Watches(&rbacv1.Role{}, enqueueGlobal, builder.WithPredicates(owned)).

@@ -163,7 +163,7 @@ func runGlobalRegistryPermissionMatrix(ctx SpecContext) {
 	f.setSelection(f.projects[0])
 	f.expectGrantsFor(f.projects[0], []string{f.viewer.group}, []string{f.admin.group})
 	f.expectRead(f.outsider, f.projects[0], http.StatusOK)
-	kubectl("delete", "rolebinding", "manual-curator", "-n", f.projects[0])
+	kubectl("delete", "rolebinding", "manual-registry-curator", "-n", f.projects[0])
 
 	By("clearing selection and rejecting invalid direct data")
 	f.setSelection()
