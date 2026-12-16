@@ -6,12 +6,6 @@ you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
     http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
 */
 
 package e2e
@@ -39,6 +33,7 @@ import (
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -47,6 +42,13 @@ import (
 )
 
 const globalRegistryBackend = capabilities.DefaultDataRegistryNamespace
+
+const (
+	globalSelectionConfigMap = "data-registry-global-project-selection"
+	globalStatusConfigMap    = "data-registry-global-project-status"
+	globalSelectionDataKey   = "selection.json"
+	globalStatusDataKey      = "status.json"
+)
 
 type globalRegistryPersona struct {
 	token, group string
@@ -59,6 +61,7 @@ type globalRegistryFixture struct {
 	client                  *kubernetes.Clientset
 	projects                []string
 	privateProject          string
+	dashboardNamespace      string
 	viewer, admin, outsider globalRegistryPersona
 	httpClient              *http.Client
 	address                 string
@@ -67,7 +70,6 @@ type globalRegistryFixture struct {
 
 func runGlobalRegistryPermissionMatrix(ctx SpecContext) {
 	assertGlobalRegistryTestClusterIsIsolated()
-	// Never modify an installed platform's Auth policy or backend namespace.
 	for _, resource := range []struct{ kind, name string }{{"crd", globalRegistryAuthCRD}, {"namespace", globalRegistryBackend}} {
 		data, err := runKubectl("get", resource.kind, resource.name, "--ignore-not-found=true", "-o", "name")
 		Expect(err).NotTo(HaveOccurred())
@@ -89,12 +91,17 @@ func runGlobalRegistryPermissionMatrix(ctx SpecContext) {
 	suffix := fmt.Sprintf("feast-gr-%x", time.Now().UnixNano())
 	f.projects = []string{suffix + "-one", suffix + "-two"}
 	f.privateProject = suffix + "-private"
-	for _, ns := range append(append([]string{}, f.projects...), f.privateProject, suffix+"-viewer", suffix+"-admin", suffix+"-outsider", globalRegistryBackend) {
+	f.dashboardNamespace = suffix + "-dashboard"
+	fixtureNamespaces := append(append([]string{}, f.projects...), f.privateProject, f.dashboardNamespace, suffix+"-viewer", suffix+"-admin", suffix+"-outsider", globalRegistryBackend)
+	for _, ns := range fixtureNamespaces {
 		namespace := ns
 		kubectl("create", "namespace", namespace)
 		DeferCleanup(func() {
 			deleteKubectlResourceWithTimeout(kubectlNamespaceCleanupTimeout, "namespace", namespace, "--ignore-not-found=true", "--wait=true", "--timeout=180s")
 		})
+	}
+	for _, project := range f.projects {
+		kubectl("label", "namespace", project, globalRegistryLabel+"=true")
 	}
 	DeferCleanup(func() {
 		deleteKubectlResourceWithTimeout(kubectlCRDCleanupTimeout, "crd", globalRegistryAuthCRD, "--ignore-not-found=true", "--wait=true", "--timeout=60s")
@@ -106,12 +113,14 @@ func runGlobalRegistryPermissionMatrix(ctx SpecContext) {
 	f.outsider = f.newPersona(suffix + "-outsider")
 	f.setAuth([]string{f.viewer.group}, []string{f.admin.group})
 	kubectl("label", "namespace", globalRegistryBackend, services.DataRegistryNamespaceLabel+"=true")
-	// Register cleanup before installing, including partial setup failures.
 	DeferCleanup(func() {
 		deleteKubectlResourceWithTimeout(kubectlFeatureStoreCleanupTimeout, "featurestore", services.DataRegistryCRName, "-n", globalRegistryBackend, "--ignore-not-found=true", "--timeout=180s")
+		deleteKubectlResourceWithTimeout(kubectlFeatureStoreCleanupTimeout, "configmap", capabilities.ConfigMapName, "-n", utils.FeastControllerNamespace, "--ignore-not-found=true", "--timeout=180s")
 	})
+	f.setCapability("true")
 	f.installBackend()
 	f.waitForBackend()
+	f.waitForGlobalStatus("unset", "")
 	f.openProxy()
 	DeferCleanup(func() {
 		if f.closeForward != nil {
@@ -119,22 +128,31 @@ func runGlobalRegistryPermissionMatrix(ctx SpecContext) {
 		}
 	})
 
-	By("denying protected requests before enrollment, including requests without a token")
-	f.expectStatus("", http.MethodGet, f.collectionPath(f.projects[0]), nil, http.StatusUnauthorized)
+	By("ignoring project labels until an authorized ConfigMap selection is written")
 	for _, project := range f.projects {
+		expectEventuallyNoGlobalRegistryResources(project)
 		f.expectRead(f.viewer, project, http.StatusForbidden)
 		f.expectRead(f.admin, project, http.StatusForbidden)
 	}
+	f.checkSelectionEditorBoundary()
 
-	By("granting two global projects through Auth groups, with no direct persona bindings")
-	for _, project := range f.projects {
-		kubectl("label", "namespace", project, globalRegistryLabel+"=true")
-	}
-	f.expectGrants([]string{f.viewer.group}, []string{f.admin.group})
-	f.checkPermissionMatrix()
-	f.checkSecretAndRBACBoundaries()
+	By("granting one project through an admin's direct ConfigMap edit")
+	f.setSelection(f.projects[0])
+	f.waitForGlobalStatus("ready", f.projects[0])
+	f.expectGrantsFor(f.projects[0], []string{f.viewer.group}, []string{f.admin.group})
+	f.checkPermissionMatrix(f.projects[0])
+	f.checkSecretAndRBACBoundaries(f.projects[0])
 
-	By("preserving a manual curator's effective access across reconciliation and label removal")
+	By("moving grants atomically from project A to project B")
+	f.setSelection(f.projects[1])
+	f.waitForGlobalStatus("ready", f.projects[1])
+	expectEventuallyNoGlobalRegistryResources(f.projects[0])
+	f.expectGrantsFor(f.projects[1], []string{f.viewer.group}, []string{f.admin.group})
+	f.expectRead(f.viewer, f.projects[0], http.StatusForbidden)
+	f.expectRead(f.viewer, f.projects[1], http.StatusOK)
+	f.expectStatus(f.admin.token, http.MethodPost, f.collectionPath(f.projects[1]), map[string]any{"namespace": []string{"matrix"}}, http.StatusOK)
+
+	By("preserving an unrelated manual curator grant outside the selected project")
 	_, err = kube.RbacV1().RoleBindings(f.projects[0]).Create(ctx, &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: "manual-registry-curator"},
 		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: services.DataRegistryAdminClusterRoleName},
@@ -142,101 +160,60 @@ func runGlobalRegistryPermissionMatrix(ctx SpecContext) {
 	}, metav1.CreateOptions{})
 	Expect(err).NotTo(HaveOccurred())
 	f.expectRead(f.outsider, f.projects[0], http.StatusOK)
-	kubectl("label", "namespace", f.projects[0], globalRegistryLabel+"-")
-	expectEventuallyNoGlobalRegistryResources(f.projects[0])
-	f.expectRead(f.viewer, f.projects[0], http.StatusForbidden)
-	f.expectStatus(f.outsider.token, http.MethodPatch, f.assetPath(f.projects[0]), map[string]any{"properties": map[string]string{"description": "curated"}}, http.StatusOK)
-	kubectl("label", "namespace", f.projects[0], globalRegistryLabel+"=true")
-	f.expectGrants([]string{f.viewer.group}, []string{f.admin.group})
-	f.expectDescription(f.viewer, f.projects[0], "curated")
-	kubectl("delete", "rolebinding", "manual-registry-curator", "-n", f.projects[0])
+	f.setSelection(f.projects[0])
+	f.expectGrantsFor(f.projects[0], []string{f.viewer.group}, []string{f.admin.group})
+	f.expectRead(f.outsider, f.projects[0], http.StatusOK)
+	kubectl("delete", "rolebinding", "manual-curator", "-n", f.projects[0])
 
-	By("removing and restoring one project's label without disturbing the other project's access or data")
-	second := f.projects[1]
-	kubectl("label", "namespace", second, globalRegistryLabel+"-")
-	expectEventuallyNoGlobalRegistryResources(second)
-	f.expectRead(f.viewer, second, http.StatusForbidden)
-	f.expectRead(f.admin, second, http.StatusForbidden)
-	f.expectRead(f.viewer, f.projects[0], http.StatusOK)
-	kubectl("label", "namespace", second, globalRegistryLabel+"=true")
-	f.expectGrants([]string{f.viewer.group}, []string{f.admin.group})
-	f.expectDescription(f.viewer, second, second)
-	By("withdrawing enrollment for false, legacy namespace-name, and malformed label values")
-	for _, value := range []string{"false", second, "wrong-value"} {
-		kubectl("label", "namespace", second, globalRegistryLabel+"="+value, "--overwrite")
-		expectEventuallyNoGlobalRegistryResources(second)
-		f.expectRead(f.viewer, second, http.StatusForbidden)
-		f.expectRead(f.admin, second, http.StatusForbidden)
-		f.expectRead(f.viewer, f.projects[0], http.StatusOK)
-		kubectl("label", "namespace", second, globalRegistryLabel+"=true", "--overwrite")
-		f.expectGrants([]string{f.viewer.group}, []string{f.admin.group})
-		f.expectDescription(f.viewer, second, second)
-	}
-
-	By("revoking old viewer and admin groups across both projects")
-	f.setAuth([]string{f.outsider.group}, []string{f.admin.group})
-	f.expectGrants([]string{f.outsider.group}, []string{f.admin.group})
-	for _, project := range f.projects {
-		f.expectRead(f.viewer, project, http.StatusForbidden)
-		f.expectRead(f.outsider, project, http.StatusOK)
-	}
-	f.setAuth([]string{f.viewer.group}, []string{f.outsider.group})
-	f.expectGrants([]string{f.viewer.group}, []string{f.outsider.group})
-	for _, project := range f.projects {
-		f.expectRead(f.admin, project, http.StatusForbidden)
-		f.expectStatus(f.outsider.token, http.MethodPatch, f.assetPath(project), map[string]any{"properties": map[string]string{"description": "new-admin"}}, http.StatusOK)
-		f.expectDescription(f.viewer, project, "new-admin")
-	}
-
-	By("withholding all managed grants for invalid or missing Auth, and restoring them on recovery")
-	f.setAuth([]string{f.viewer.group}, []string{})
+	By("clearing selection and rejecting invalid direct data")
+	f.setSelection()
+	f.waitForGlobalStatus("unset", "")
 	f.expectNoGrants()
-	for _, project := range f.projects {
-		f.expectRead(f.viewer, project, http.StatusForbidden)
-		f.expectRead(f.outsider, project, http.StatusForbidden)
-	}
+	f.setSelection(f.projects[0], f.projects[1])
+	f.waitForGlobalStatus("error", "")
+	Eventually(func() (string, error) {
+		data, err := runKubectlPoll("get", "featurestore", services.DataRegistryCRName, "-n", globalRegistryBackend,
+			"-o", fmt.Sprintf("jsonpath={.status.conditions[?(@.type=='%s')].reason}", feastdevv1.GlobalDataRegistryConditionType))
+		return string(data), err
+	}, "2m", "2s").Should(Equal("TooManyProjects"))
+	f.expectNoGrants()
+
+	By("reconciling Auth group changes and withholding access for invalid Auth")
+	f.setSelection(f.projects[0])
+	f.expectGrantsFor(f.projects[0], []string{f.viewer.group}, []string{f.admin.group})
+	f.setAuth([]string{f.outsider.group}, []string{f.admin.group})
+	f.expectGrantsFor(f.projects[0], []string{f.outsider.group}, []string{f.admin.group})
+	f.expectRead(f.viewer, f.projects[0], http.StatusForbidden)
+	f.expectRead(f.outsider, f.projects[0], http.StatusOK)
+	f.setAuth([]string{f.viewer.group}, nil)
+	f.expectNoGrants()
 	f.setAuth([]string{f.viewer.group}, []string{f.admin.group})
-	f.expectGrants([]string{f.viewer.group}, []string{f.admin.group})
+	f.expectGrantsFor(f.projects[0], []string{f.viewer.group}, []string{f.admin.group})
 	kubectl("delete", "auth", "auth")
 	f.expectNoGrants()
-	for _, project := range f.projects {
-		f.expectRead(f.viewer, project, http.StatusForbidden)
-		f.expectRead(f.admin, project, http.StatusForbidden)
-	}
 	f.setAuth([]string{f.viewer.group}, []string{f.admin.group})
-	f.expectGrants([]string{f.viewer.group}, []string{f.admin.group})
+	f.expectGrantsFor(f.projects[0], []string{f.viewer.group}, []string{f.admin.group})
 
 	By("revoking and restoring access when the platform capability changes")
-	DeferCleanup(func() {
-		deleteKubectlResourceWithTimeout(kubectlFeatureStoreCleanupTimeout, "configmap", capabilities.ConfigMapName, "-n", utils.FeastControllerNamespace, "--ignore-not-found=true", "--timeout=180s")
-	})
 	f.setCapability("false")
 	f.expectNoGrants()
 	f.waitForBackendPhase("Failed")
 	f.setCapability("true")
 	f.waitForBackend()
-	f.expectGrants([]string{f.viewer.group}, []string{f.admin.group})
+	f.expectGrantsFor(f.projects[0], []string{f.viewer.group}, []string{f.admin.group})
 	f.openProxy()
-	for _, project := range f.projects {
-		f.expectRead(f.viewer, project, http.StatusOK)
-	}
-	// Delete while the CR exists, so its controller can release the platform
-	// ConfigMap's finalizer before the standalone defaults take over again.
+	f.expectRead(f.viewer, f.projects[0], http.StatusOK)
 	deleteKubectlResourceWithTimeout(kubectlFeatureStoreCleanupTimeout, "configmap", capabilities.ConfigMapName, "-n", utils.FeastControllerNamespace, "--timeout=180s")
 
-	By("revoking grants when the backend annotation is disabled, then recovering without relabeling projects")
+	By("revoking grants when the backend annotation is disabled and restored")
 	kubectl("annotate", "featurestore", services.DataRegistryCRName, "-n", globalRegistryBackend, services.DataRegistryAnnotation+"-")
 	f.expectNoGrants()
 	f.waitForBackendPhase("Failed")
 	kubectl("annotate", "featurestore", services.DataRegistryCRName, "-n", globalRegistryBackend, services.DataRegistryAnnotation+"=true")
 	f.waitForBackend()
-	f.expectGrants([]string{f.viewer.group}, []string{f.admin.group})
-	f.openProxy()
-	for _, project := range f.projects {
-		f.expectRead(f.viewer, project, http.StatusOK)
-	}
+	f.expectGrantsFor(f.projects[0], []string{f.viewer.group}, []string{f.admin.group})
 
-	By("revoking grants when the registry is deleted, and rejecting a replacement in a tenant namespace")
+	By("revoking grants when the backend is deleted and rejecting a tenant replacement")
 	deleteKubectlResourceWithTimeout(kubectlFeatureStoreCleanupTimeout, "featurestore", services.DataRegistryCRName, "-n", globalRegistryBackend, "--timeout=180s")
 	f.expectNoGrants()
 	DeferCleanup(func() {
@@ -244,7 +221,8 @@ func runGlobalRegistryPermissionMatrix(ctx SpecContext) {
 	})
 	f.applyBackend(f.projects[0])
 	Eventually(func() (string, error) {
-		data, err := runKubectlPoll("get", "featurestore", services.DataRegistryCRName, "-n", f.projects[0], "-o", fmt.Sprintf("jsonpath={.status.conditions[?(@.type=='%s')].reason}", feastdevv1.ReadyType))
+		data, err := runKubectlPoll("get", "featurestore", services.DataRegistryCRName, "-n", f.projects[0], "-o",
+			fmt.Sprintf("jsonpath={.status.conditions[?(@.type=='%s')].reason}", feastdevv1.ReadyType))
 		return string(data), err
 	}, "2m", "2s").Should(Equal(feastdevv1.DataRegistryNamespaceRejectedReason))
 	f.expectNoGrants()
@@ -256,7 +234,6 @@ func (f *globalRegistryFixture) newPersona(namespace string) globalRegistryPerso
 	expiration := int64(3600)
 	token, err := f.client.CoreV1().ServiceAccounts(namespace).CreateToken(f.ctx, "persona", &authenticationv1.TokenRequest{Spec: authenticationv1.TokenRequestSpec{ExpirationSeconds: &expiration}}, metav1.CreateOptions{})
 	Expect(err).NotTo(HaveOccurred())
-	// Retaining the administrator's client certificate would bypass token auth.
 	actorConfig := &rest.Config{Host: f.config.Host, TLSClientConfig: rest.TLSClientConfig{CAFile: f.config.CAFile, CAData: f.config.CAData, ServerName: f.config.ServerName, Insecure: f.config.Insecure}, BearerToken: token.Status.Token, Timeout: kubectlPollTimeout}
 	actorClient, err := kubernetes.NewForConfig(actorConfig)
 	Expect(err).NotTo(HaveOccurred())
@@ -269,8 +246,35 @@ func (f *globalRegistryFixture) setAuth(viewers, admins []string) {
 	applyGlobalRegistryObject(map[string]any{"apiVersion": "services.platform.opendatahub.io/v1alpha1", "kind": "Auth", "metadata": map[string]string{"name": "auth"}, "spec": groups.Spec})
 }
 
+func (f *globalRegistryFixture) setSelection(projects ...string) {
+	items := make([]any, 0, len(projects))
+	for _, project := range projects {
+		items = append(items, map[string]string{"namespace": project})
+	}
+	encoded, err := json.Marshal(map[string]any{"schemaVersion": 1, "projects": items})
+	Expect(err).NotTo(HaveOccurred())
+	Eventually(func() error {
+		cm, err := f.admin.client.CoreV1().ConfigMaps(globalRegistryBackend).Get(f.ctx, globalSelectionConfigMap, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		cm.Data[globalSelectionDataKey] = string(encoded)
+		_, err = f.admin.client.CoreV1().ConfigMaps(globalRegistryBackend).Update(f.ctx, cm, metav1.UpdateOptions{})
+		return err
+	}, "2m", "2s").Should(Succeed(), "Auth.adminGroups must be able to update the selection ConfigMap")
+}
+
+func (f *globalRegistryFixture) checkSelectionEditorBoundary() {
+	_, err := f.admin.client.CoreV1().ConfigMaps(globalRegistryBackend).Get(f.ctx, globalSelectionConfigMap, metav1.GetOptions{})
+	Expect(err).NotTo(HaveOccurred())
+	_, err = f.viewer.client.CoreV1().ConfigMaps(globalRegistryBackend).Get(f.ctx, globalSelectionConfigMap, metav1.GetOptions{})
+	Expect(apierrors.IsForbidden(err)).To(BeTrue(), "ordinary users must not read or edit the selection through the admin Role")
+	_, err = f.admin.client.CoreV1().ConfigMaps(globalRegistryBackend).Get(f.ctx, globalStatusConfigMap, metav1.GetOptions{})
+	Expect(apierrors.IsForbidden(err)).To(BeTrue(), "the admin Role must not grant access to the Feast status ConfigMap")
+}
+
 func (f *globalRegistryFixture) installBackend() {
-	_, err := f.client.CoreV1().Secrets(globalRegistryBackend).Create(f.ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "global-registry-sql"}, StringData: map[string]string{"sql": "path: sqlite:////tmp/global-registry.db\n"}}, metav1.CreateOptions{})
+	_, err := f.client.CoreV1().Secrets(globalRegistryBackend).Create(f.ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "global-registry-sql"}, StringData: map[string]string{"sql": "path: sqlite:////tmp/global-registry.db"}}, metav1.CreateOptions{})
 	Expect(err).NotTo(HaveOccurred())
 	host := "feast-data-registry-data-registry." + globalRegistryBackend + ".svc"
 	certPEM, keyPEM, err := cert.GenerateSelfSignedCertKey(host, nil, nil)
@@ -306,9 +310,7 @@ func applyGlobalRegistryObject(obj any) {
 	Expect(err).NotTo(HaveOccurred())
 }
 
-func (f *globalRegistryFixture) waitForBackend() {
-	f.waitForBackendPhase("Ready")
-}
+func (f *globalRegistryFixture) waitForBackend() { f.waitForBackendPhase("Ready") }
 
 func (f *globalRegistryFixture) waitForBackendPhase(phase string) {
 	Eventually(func() (string, error) {
@@ -317,11 +319,55 @@ func (f *globalRegistryFixture) waitForBackendPhase(phase string) {
 	}, "5m", "2s").Should(Equal(phase))
 }
 
+func (f *globalRegistryFixture) waitForGlobalStatus(want, project string) {
+	Eventually(func() error {
+		selection, err := f.client.CoreV1().ConfigMaps(globalRegistryBackend).Get(f.ctx, globalSelectionConfigMap, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		cm, err := f.client.CoreV1().ConfigMaps(globalRegistryBackend).Get(f.ctx, globalStatusConfigMap, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		var status map[string]any
+		if err := json.Unmarshal([]byte(cm.Data[globalStatusDataKey]), &status); err != nil {
+			return err
+		}
+		state, _ := status["state"].(string)
+		selectionUID, _ := status["observedSelectionUID"].(string)
+		selectionRV, _ := status["observedSelectionResourceVersion"].(string)
+		if state != want || selectionUID != string(selection.UID) || selectionRV != selection.ResourceVersion {
+			return fmt.Errorf("status is %s for %s/%s; want current %s", state, selectionUID, selectionRV, want)
+		}
+		projects, _ := status["projects"].([]any)
+		if project == "" {
+			if len(projects) != 0 {
+				return fmt.Errorf("status still reports projects: %#v", projects)
+			}
+		} else {
+			if len(projects) != 1 {
+				return fmt.Errorf("status projects are %#v, want %s", projects, project)
+			}
+			item, _ := projects[0].(map[string]any)
+			namespace, _ := item["namespace"].(string)
+			if namespace != project {
+				return fmt.Errorf("status project is %q, want %s", namespace, project)
+			}
+		}
+		return nil
+	}, "2m", "2s").Should(Succeed())
+}
+
 func (f *globalRegistryFixture) setCapability(enabled string) {
 	applyGlobalRegistryObject(map[string]any{
 		"apiVersion": "v1", "kind": "ConfigMap",
 		"metadata": map[string]string{"name": capabilities.ConfigMapName, "namespace": utils.FeastControllerNamespace},
-		"data":     map[string]string{capabilities.KeyFeatureStoreEnabled: "true", capabilities.KeyDataRegistryEnabled: enabled, capabilities.KeyDataRegistryNamespace: globalRegistryBackend},
+		"data": map[string]string{
+			capabilities.KeyFeatureStoreEnabled:   "true",
+			capabilities.KeyDataRegistryEnabled:   enabled,
+			capabilities.KeyDataRegistryNamespace: globalRegistryBackend,
+			capabilities.KeyDashboardNamespace:    f.dashboardNamespace,
+		},
 	})
 }
 
@@ -331,8 +377,6 @@ func (f *globalRegistryFixture) openProxy() {
 		f.closeForward = nil
 		closeForward()
 	}
-	// OpenShift may replace the fixture certificate with a service certificate.
-	// Trust the actual serving certificate as well as the initial test CA.
 	servingSecret, err := f.client.CoreV1().Secrets(globalRegistryBackend).Get(f.ctx, "feast-data-registry-data-registry-tls", metav1.GetOptions{})
 	Expect(err).NotTo(HaveOccurred())
 	tlsConfig := f.httpClient.Transport.(*http.Transport).TLSClientConfig.Clone()
@@ -365,9 +409,6 @@ func (f *globalRegistryFixture) assetPath(project string) string {
 func (f *globalRegistryFixture) request(ctx context.Context, token, method, path string, body any) (int, []byte, error) {
 	var data []byte
 	var err error
-	// A new TokenRequest carries a distinct credential ID in TokenReview's
-	// user extras, which are part of the proxy's SAR cache key. Keep the same
-	// ServiceAccount and groups while evaluating the current phase's policy.
 	for _, persona := range []globalRegistryPersona{f.viewer, f.admin, f.outsider} {
 		if token != "" && token == persona.token {
 			namespace := strings.TrimPrefix(persona.group, "system:serviceaccounts:")
@@ -418,20 +459,30 @@ func (f *globalRegistryFixture) expectDescription(persona globalRegistryPersona,
 	status, data, err := f.request(f.ctx, persona.token, http.MethodGet, f.assetPath(project), nil)
 	Expect(err).NotTo(HaveOccurred())
 	Expect(status).To(Equal(http.StatusOK))
-	var asset struct {
-		Properties map[string]string `json:"properties"`
-	}
+	var asset map[string]any
 	Expect(json.Unmarshal(data, &asset)).To(Succeed())
-	Expect(asset.Properties["description"]).To(Equal(description))
+	properties, _ := asset["properties"].(map[string]any)
+	Expect(properties["description"]).To(Equal(description))
 }
 
-func (f *globalRegistryFixture) expectGrants(viewers, admins []string) {
-	for _, project := range f.projects {
-		expectEventuallyRoleBinding(project, "data-registry-global-viewer", "ClusterRole", services.DataRegistryViewerClusterRoleName, viewers, admins)
-		expectEventuallyRoleBinding(project, "data-registry-global-admin", "ClusterRole", services.DataRegistryAdminClusterRoleName, admins)
-		expectEventuallyRoleBinding(project, "data-registry-global-discovery", "Role", "data-registry-project-discovery", viewers, admins)
-		expectEventuallyDiscoveryRole(project)
-	}
+func (f *globalRegistryFixture) expectGrantsFor(project string, viewers, admins []string) {
+	expectEventuallyRoleBinding(project, "data-registry-global-viewer", "ClusterRole", services.DataRegistryViewerClusterRoleName, viewers, admins)
+	expectEventuallyRoleBinding(project, "data-registry-global-admin", "ClusterRole", services.DataRegistryAdminClusterRoleName, admins)
+	Eventually(func() error {
+		for _, resource := range []struct{ kind, name string }{
+			{"role", "data-registry-project-discovery"},
+			{"rolebinding", "data-registry-global-discovery"},
+		} {
+			data, err := runKubectlPoll("get", resource.kind, resource.name, "-n", project, "-o", "name", "--ignore-not-found=true")
+			if err != nil {
+				return err
+			}
+			if outputHasResources(data) {
+				return fmt.Errorf("legacy %s %s remains in %s", resource.kind, resource.name, project)
+			}
+		}
+		return nil
+	}, "2m", "2s").Should(Succeed())
 }
 
 func (f *globalRegistryFixture) expectNoGrants() {
@@ -440,31 +491,33 @@ func (f *globalRegistryFixture) expectNoGrants() {
 	}
 }
 
-func (f *globalRegistryFixture) checkPermissionMatrix() {
-	for _, project := range f.projects {
-		f.expectRead(f.viewer, project, http.StatusOK)
-		f.expectRead(f.admin, project, http.StatusOK)
-		f.expectRead(f.outsider, project, http.StatusForbidden)
-		f.expectStatus(f.viewer.token, http.MethodPost, f.collectionPath(project), map[string]any{"namespace": []string{"viewer-must-not-create"}}, http.StatusForbidden)
-		f.expectStatus(f.admin.token, http.MethodPost, f.collectionPath(project), map[string]any{"namespace": []string{"matrix"}}, http.StatusOK)
-		f.expectStatus(f.admin.token, http.MethodPost, f.collectionPath(project)+"/matrix/volumes", map[string]any{"name": "asset", "format": "documents", "storage_location": "s3://test-bucket/", "properties": map[string]string{"description": project}}, http.StatusOK)
-		f.expectStatus(f.viewer.token, http.MethodPatch, f.assetPath(project), map[string]any{"properties": map[string]string{"description": "forbidden"}}, http.StatusForbidden)
-		f.expectStatus(f.viewer.token, http.MethodDelete, f.assetPath(project), nil, http.StatusForbidden)
-		f.expectDescription(f.viewer, project, project)
-	}
+func (f *globalRegistryFixture) checkPermissionMatrix(project string) {
+	f.expectRead(f.viewer, project, http.StatusOK)
+	f.expectRead(f.admin, project, http.StatusOK)
+	f.expectRead(f.outsider, project, http.StatusForbidden)
+	f.expectStatus(f.viewer.token, http.MethodPost, f.collectionPath(project), map[string]any{"namespace": []string{"viewer-must-not-create"}}, http.StatusForbidden)
+	f.expectStatus(f.admin.token, http.MethodPost, f.collectionPath(project), map[string]any{"namespace": []string{"matrix"}}, http.StatusOK)
+	f.expectStatus(f.admin.token, http.MethodPost, f.collectionPath(project)+"/matrix/volumes", map[string]any{"name": "asset", "format": "documents", "storage_location": "s3://test-bucket/", "properties": map[string]string{"description": project}}, http.StatusOK)
+	f.expectStatus(f.viewer.token, http.MethodPatch, f.assetPath(project), map[string]any{"properties": map[string]string{"description": "forbidden"}}, http.StatusForbidden)
+	f.expectStatus(f.viewer.token, http.MethodDelete, f.assetPath(project), nil, http.StatusForbidden)
+	f.expectDescription(f.viewer, project, project)
 	for _, persona := range []globalRegistryPersona{f.viewer, f.admin, f.outsider} {
 		f.expectRead(persona, f.privateProject, http.StatusForbidden)
 	}
 }
 
-func (f *globalRegistryFixture) checkSecretAndRBACBoundaries() {
+func (f *globalRegistryFixture) checkSecretAndRBACBoundaries(project string) {
 	for _, persona := range []globalRegistryPersona{f.viewer, f.admin, f.outsider} {
-		for _, project := range f.projects {
-			for _, permission := range []struct{ group, resource, verb string }{{"", "secrets", "list"}, {"", "secrets", "update"}, {"", "secrets", "patch"}, {rbacv1.GroupName, "rolebindings", "create"}} {
-				result, err := persona.client.AuthorizationV1().SelfSubjectAccessReviews().Create(f.ctx, &authorizationv1.SelfSubjectAccessReview{Spec: authorizationv1.SelfSubjectAccessReviewSpec{ResourceAttributes: &authorizationv1.ResourceAttributes{Group: permission.group, Resource: permission.resource, Verb: permission.verb, Namespace: project}}}, metav1.CreateOptions{})
-				Expect(err).NotTo(HaveOccurred())
-				Expect(result.Status.Allowed).To(BeFalse(), "%s %s in %s must not be granted by registry roles", permission.verb, permission.resource, project)
-			}
+		for _, permission := range []struct{ group, resource, verb string }{
+			{"", "secrets", "list"}, {"", "secrets", "update"}, {"", "secrets", "patch"}, {rbacv1.GroupName, "rolebindings", "create"},
+		} {
+			result, err := persona.client.AuthorizationV1().SelfSubjectAccessReviews().Create(f.ctx, &authorizationv1.SelfSubjectAccessReview{
+				Spec: authorizationv1.SelfSubjectAccessReviewSpec{ResourceAttributes: &authorizationv1.ResourceAttributes{
+					Group: permission.group, Resource: permission.resource, Verb: permission.verb, Namespace: project,
+				}},
+			}, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.Status.Allowed).To(BeFalse(), "%s %s in %s must not be granted by registry roles", permission.verb, permission.resource, project)
 		}
 	}
 }

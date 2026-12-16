@@ -71,12 +71,9 @@ var _ = Describe("global Data Registry controller", Label("global-registry"), fu
 
 func assertGlobalRegistryTestClusterIsIsolated() {
 	By("checking that the temporary registry fixture cannot affect existing platform grants")
-	namespaces, err := runKubectl("get", "namespaces", "-l", globalRegistryLabel, "-o", "name")
-	Expect(err).NotTo(HaveOccurred())
-	if strings.TrimSpace(string(namespaces)) != "" {
-		skipGlobalRegistryTest("global Data Registry projects already exist in this cluster")
-	}
-
+	// Legacy Namespace labels do not select a project and are intentionally not
+	// treated as a reason to skip this fixture.
+	var err error
 	grants, err := runKubectl("get", "roles,rolebindings", "--all-namespaces", "-l", globalRegistryOwned+"=true", "-o", "name")
 	Expect(err).NotTo(HaveOccurred())
 	if outputHasResources(grants) {
@@ -95,7 +92,8 @@ func assertGlobalRegistryTestClusterIsIsolated() {
 	}
 
 	clusterResources, err := runKubectl("get", "clusterroles", services.DataRegistryViewerClusterRoleName,
-		services.DataRegistryAdminClusterRoleName, "feast-data-registry-editor", "--ignore-not-found=true", "-o", "name")
+		services.DataRegistryAdminClusterRoleName, "feast-data-registry-editor",
+		"--ignore-not-found=true", "-o", "name")
 	Expect(err).NotTo(HaveOccurred())
 	if outputHasResources(clusterResources) {
 		skipGlobalRegistryTest("Data Registry cluster roles already exist in this cluster")
@@ -145,25 +143,6 @@ func expectEventuallyRoleBinding(namespace, name, kind, roleName string, groupLi
 		sort.Strings(actualSubjects)
 		if fmt.Sprint(actualSubjects) != fmt.Sprint(expectedSubjects) {
 			return fmt.Errorf("RoleBinding %s/%s subjects are %v, want %v", namespace, name, actualSubjects, expectedSubjects)
-		}
-		return nil
-	}, "2m", "2s").Should(Succeed())
-}
-
-func expectEventuallyDiscoveryRole(namespace string) {
-	Eventually(func() error {
-		data, err := runKubectlPoll("get", "role", "data-registry-project-discovery", "-n", namespace, "-o", "json")
-		if err != nil {
-			return err
-		}
-		var role rbacv1.Role
-		if err := json.Unmarshal(data, &role); err != nil {
-			return err
-		}
-		if len(role.Rules) != 1 || fmt.Sprint(role.Rules[0].Resources) != "[namespaces]" ||
-			fmt.Sprint(role.Rules[0].ResourceNames) != fmt.Sprintf("[%s]", namespace) ||
-			fmt.Sprint(role.Rules[0].Verbs) != "[get]" {
-			return fmt.Errorf("discovery Role has unexpected rules: %#v", role.Rules)
 		}
 		return nil
 	}, "2m", "2s").Should(Succeed())

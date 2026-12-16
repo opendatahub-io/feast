@@ -6,19 +6,15 @@ you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
     http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
 */
 
 package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -28,6 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -37,24 +34,54 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
-func newGlobalRegistryTestReconciler(t *testing.T, namespaces ...*corev1.Namespace) (*GlobalDataRegistryReconciler, client.Client) {
+const (
+	testBackendNamespace   = capabilities.DefaultDataRegistryNamespace
+	testDashboardNamespace = "dashboard-system"
+)
+
+func newGlobalRegistryTestReconciler(t *testing.T, projectNames ...string) (*GlobalDataRegistryReconciler, client.Client) {
 	t.Helper()
-	t.Setenv("POD_NAMESPACE", "")
-	t.Setenv("FEAST_PLATFORM_CAPABILITIES_REQUIRED", "false")
+	t.Setenv("POD_NAMESPACE", "operator-system")
+	t.Setenv("FEAST_PLATFORM_CAPABILITIES_REQUIRED", "true")
 	scheme := runtime.NewScheme()
-	if err := corev1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	if err := rbacv1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	if err := feastdevv1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
+	for _, add := range []func(*runtime.Scheme) error{
+		corev1.AddToScheme, rbacv1.AddToScheme, feastdevv1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
 	}
 	scheme.AddKnownTypeWithName(globalAuthGVK, &unstructured.Unstructured{})
-	objects := make([]client.Object, 0, len(namespaces)+1)
-	for _, ns := range namespaces {
-		objects = append(objects, ns)
+
+	objects := make([]client.Object, 0, 6+len(projectNames))
+	objects = append(objects,
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testBackendNamespace, Labels: map[string]string{
+			services.DataRegistryPlatformNamespaceLabel: "true",
+		}}, Status: corev1.NamespaceStatus{Phase: corev1.NamespaceActive}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: capabilities.ConfigMapName, Namespace: "operator-system"}, Data: map[string]string{
+			capabilities.KeyFeatureStoreEnabled:   "true",
+			capabilities.KeyDataRegistryEnabled:   "true",
+			capabilities.KeyDataRegistryNamespace: testBackendNamespace,
+			capabilities.KeyDashboardNamespace:    testDashboardNamespace,
+		}},
+		&feastdevv1.FeatureStore{
+			ObjectMeta: metav1.ObjectMeta{Name: services.DataRegistryCRName, Namespace: testBackendNamespace,
+				Annotations: map[string]string{services.DataRegistryAnnotation: "true"}},
+			Status: feastdevv1.FeatureStoreStatus{Conditions: []metav1.Condition{
+				{Type: feastdevv1.ReadyType, Status: metav1.ConditionTrue, Reason: "Ready", Message: "ready", LastTransitionTime: metav1.Now()},
+				{Type: feastdevv1.RegistryReadyType, Status: metav1.ConditionTrue, Reason: "Ready", Message: "registry ready", LastTransitionTime: metav1.Now()},
+			}},
+		},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+			Name: globalSelectionConfigMapName, Namespace: testBackendNamespace, UID: types.UID("selection-uid"),
+			Labels: map[string]string{"app.kubernetes.io/managed-by": "feast-operator"},
+		}, Data: map[string]string{globalSelectionDataKey: "{\"schemaVersion\":1,\"projects\":[]}"}},
+	)
+	for i, name := range projectNames {
+		objects = append(objects, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+			Name: name, UID: types.UID("project-uid-" + name),
+		}, Status: corev1.NamespaceStatus{Phase: corev1.NamespaceActive}})
+		_ = i
 	}
 	auth := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": globalAuthGVK.GroupVersion().String(),
@@ -66,85 +93,21 @@ func newGlobalRegistryTestReconciler(t *testing.T, namespaces ...*corev1.Namespa
 		},
 	}}
 	objects = append(objects, auth)
-	objects = append(objects, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-		Name: capabilities.DefaultDataRegistryNamespace, Labels: map[string]string{services.DataRegistryNamespaceLabel: "true"},
-	}})
-	objects = append(objects, &feastdevv1.FeatureStore{ObjectMeta: metav1.ObjectMeta{
-		Name: services.DataRegistryCRName, Namespace: "rhoai-data-registry",
-		Annotations: map[string]string{services.DataRegistryAnnotation: "true"},
-	}})
-	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
-	return &GlobalDataRegistryReconciler{Client: cl, APIReader: cl}, cl
-}
-
-func labeledGlobalNamespace(name string) *corev1.Namespace {
-	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-		Name: name, Labels: map[string]string{GlobalDataRegistryNamespaceLabel: "true"},
-	}}
-}
-
-func TestGlobalRegistryLabelValueContract(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		value     string
-		remove    bool
-		enrolled  bool
-		wantError bool
-	}{
-		{name: "true enrolls", value: "true", enrolled: true},
-		{name: "false withdraws", value: "false"},
-		{name: "missing withdraws", remove: true},
-		{name: "empty is invalid", value: "", wantError: true},
-		{name: "uppercase true is invalid", value: "True", wantError: true},
-		{name: "uppercase false is invalid", value: "False", wantError: true},
-		{name: "legacy namespace name is invalid", value: "global-one", wantError: true},
-		{name: "other value is invalid", value: "enabled", wantError: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			first, other := labeledGlobalNamespace("global-one"), labeledGlobalNamespace("global-two")
-			r, cl := newGlobalRegistryTestReconciler(t, first, other)
-			mustGlobalWrite(t, reconcileGlobalRegistry(t, r))
-			otherVersion := getGlobalBinding(t, cl, other.Name, globalViewerBindingName).ResourceVersion
-			manual := &rbacv1.RoleBinding{
-				ObjectMeta: metav1.ObjectMeta{Name: "manual-curator", Namespace: first.Name},
-				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: services.DataRegistryAdminClusterRoleName},
-			}
-			ctx := context.Background()
-			mustGlobalWrite(t, cl.Create(ctx, manual))
-			current := &corev1.Namespace{}
-			mustGlobalWrite(t, cl.Get(ctx, client.ObjectKeyFromObject(first), current))
-			if tc.remove {
-				delete(current.Labels, GlobalDataRegistryNamespaceLabel)
-			} else {
-				current.Labels[GlobalDataRegistryNamespaceLabel] = tc.value
-			}
-			mustGlobalWrite(t, cl.Update(ctx, current))
-			err := reconcileGlobalRegistry(t, r)
-			if (err != nil) != tc.wantError {
-				t.Fatalf("reconcile error = %v, wantError %v", err, tc.wantError)
-			}
-			if tc.enrolled {
-				for _, binding := range []string{globalViewerBindingName, globalAdminBindingName, globalDiscoveryBindingName} {
-					getGlobalBinding(t, cl, first.Name, binding)
-				}
-			} else {
-				assertGlobalResourcesAbsent(t, cl, first.Name)
-			}
-			mustGlobalWrite(t, cl.Get(ctx, client.ObjectKeyFromObject(manual), &rbacv1.RoleBinding{}))
-			if got := getGlobalBinding(t, cl, other.Name, globalViewerBindingName).ResourceVersion; got != otherVersion {
-				t.Fatalf("changing one project's label updated the other project's grant: %s -> %s", otherVersion, got)
-			}
-			if current.Labels == nil {
-				current.Labels = map[string]string{}
-			}
-			current.Labels[GlobalDataRegistryNamespaceLabel] = "true"
-			mustGlobalWrite(t, cl.Update(ctx, current))
-			mustGlobalWrite(t, reconcileGlobalRegistry(t, r))
-			for _, binding := range []string{globalViewerBindingName, globalAdminBindingName, globalDiscoveryBindingName} {
-				getGlobalBinding(t, cl, first.Name, binding)
-			}
-		})
+	emptyStatus, err := json.Marshal(globalRegistryStatus{SchemaVersion: 1, State: "unset", Projects: []globalRegistryObservedProject{}})
+	if err != nil {
+		t.Fatal(err)
 	}
+	objects = append(objects, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Name: globalStatusConfigMapName, Namespace: testBackendNamespace, Labels: globalRegistryLabels(),
+	}, Data: map[string]string{globalStatusDataKey: string(emptyStatus)}})
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&feastdevv1.FeatureStore{}, &corev1.Namespace{}).
+		WithObjects(objects...).Build()
+	reconciler := &GlobalDataRegistryReconciler{
+		Client: cl, APIReader: cl,
+	}
+	return reconciler, cl
 }
 
 func reconcileGlobalRegistry(t *testing.T, r *GlobalDataRegistryReconciler) error {
@@ -153,513 +116,510 @@ func reconcileGlobalRegistry(t *testing.T, r *GlobalDataRegistryReconciler) erro
 	return err
 }
 
-type globalRegistryFailDeleteClient struct {
-	client.Client
-	namespace              string
-	name                   string
-	sawDeletePreconditions bool
-}
-
-func (c *globalRegistryFailDeleteClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
-	if binding, ok := obj.(*rbacv1.RoleBinding); ok && binding.Namespace == c.namespace && binding.Name == c.name {
-		for _, option := range opts {
-			if preconditions, ok := option.(client.Preconditions); ok && preconditions.UID != nil && preconditions.ResourceVersion != nil {
-				c.sawDeletePreconditions = true
-			}
-		}
-		return errors.New("injected RoleBinding delete failure")
+func setGlobalSelection(t *testing.T, cl client.Client, raw string) *corev1.ConfigMap {
+	t.Helper()
+	ctx := context.Background()
+	cm := &corev1.ConfigMap{}
+	key := types.NamespacedName{Namespace: testBackendNamespace, Name: globalSelectionConfigMapName}
+	if err := cl.Get(ctx, key, cm); err != nil {
+		t.Fatal(err)
 	}
-	return c.Client.Delete(ctx, obj, opts...)
+	cm.Data[globalSelectionDataKey] = raw
+	if err := cl.Update(ctx, cm); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Get(ctx, key, cm); err != nil {
+		t.Fatal(err)
+	}
+	return cm
 }
 
 func getGlobalBinding(t *testing.T, cl client.Client, namespace, name string) *rbacv1.RoleBinding {
 	t.Helper()
-	var binding rbacv1.RoleBinding
-	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: namespace, Name: name}, &binding); err != nil {
+	binding := &rbacv1.RoleBinding{}
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: namespace, Name: name}, binding); err != nil {
 		t.Fatal(err)
 	}
-	return &binding
+	return binding
 }
 
-func assertGlobalResourcesAbsent(t *testing.T, cl client.Client, namespace string) {
+func subjectNames(subjects []rbacv1.Subject) []string {
+	names := make([]string, 0, len(subjects))
+	for _, subject := range subjects {
+		names = append(names, subject.Name)
+	}
+	return names
+}
+
+func expectGlobalBindingMissing(t *testing.T, cl client.Client, namespace, name string) {
 	t.Helper()
-	ctx := context.Background()
-	for _, name := range []string{globalViewerBindingName, globalAdminBindingName, globalDiscoveryBindingName} {
-		if err := cl.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
-			t.Errorf("RoleBinding %s/%s: want NotFound, got %v", namespace, name, err)
-		}
-	}
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: namespace, Name: globalDiscoveryRoleName}, &rbacv1.Role{}); !apierrors.IsNotFound(err) {
-		t.Errorf("discovery Role %s: want NotFound, got %v", namespace, err)
+	err := cl.Get(context.Background(), types.NamespacedName{Namespace: namespace, Name: name}, &rbacv1.RoleBinding{})
+	if !apierrors.IsNotFound(err) {
+		t.Fatalf("expected RoleBinding %s/%s to be absent, got %v", namespace, name, err)
 	}
 }
 
-func TestGlobalRegistryGrantsAndRevokesOnManualLabelChange(t *testing.T) {
-	ns := labeledGlobalNamespace("global-ai-assets")
-	r, cl := newGlobalRegistryTestReconciler(t, ns)
+func readGlobalStatus(t *testing.T, cl client.Client) globalRegistryStatus {
+	t.Helper()
+	cm := &corev1.ConfigMap{}
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testBackendNamespace, Name: globalStatusConfigMapName}, cm); err != nil {
+		t.Fatal(err)
+	}
+	var status globalRegistryStatus
+	if err := json.Unmarshal([]byte(cm.Data[globalStatusDataKey]), &status); err != nil {
+		t.Fatal(err)
+	}
+	return status
+}
+
+func readGlobalCondition(t *testing.T, cl client.Client) metav1.Condition {
+	t.Helper()
+	store := &feastdevv1.FeatureStore{}
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testBackendNamespace, Name: services.DataRegistryCRName}, store); err != nil {
+		t.Fatal(err)
+	}
+	condition := apimeta.FindStatusCondition(store.Status.Conditions, globalRegistryConditionType)
+	if condition == nil {
+		t.Fatal("GlobalDataRegistry condition is missing")
+	}
+	return *condition
+}
+
+func setTestAuthGroups(t *testing.T, cl client.Client, allowed, admins []string) {
+	t.Helper()
+	auth := &unstructured.Unstructured{}
+	auth.SetGroupVersionKind(globalAuthGVK)
+	if err := cl.Get(context.Background(), types.NamespacedName{Name: "auth"}, auth); err != nil {
+		t.Fatal(err)
+	}
+	if err := unstructured.SetNestedStringSlice(auth.Object, allowed, "spec", "allowedGroups"); err != nil {
+		t.Fatal(err)
+	}
+	if err := unstructured.SetNestedStringSlice(auth.Object, admins, "spec", "adminGroups"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Update(context.Background(), auth); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestParseGlobalRegistrySelection(t *testing.T) {
+	tests := []struct {
+		name, raw, reason string
+		count             int
+	}{
+		{name: "empty", raw: "{\"schemaVersion\":1,\"projects\":[]}", count: 0},
+		{name: "one", raw: "{\"schemaVersion\":1,\"projects\":[{\"namespace\":\"shared-data\"}]}", count: 1},
+		{name: "malformed JSON", raw: "{", reason: "InvalidSelection"},
+		{name: "duplicate JSON field", raw: "{\"schemaVersion\":1,\"schemaVersion\":1,\"projects\":[]}", reason: "InvalidSelection"},
+		{name: "unknown top-level field", raw: "{\"schemaVersion\":1,\"projects\":[],\"revision\":2}", reason: "InvalidSelection"},
+		{name: "unknown project field", raw: "{\"schemaVersion\":1,\"projects\":[{\"namespace\":\"shared-data\",\"uid\":\"x\"}]}", reason: "InvalidSelection"},
+		{name: "unsupported schema", raw: "{\"schemaVersion\":2,\"projects\":[]}", reason: "UnsupportedSchemaVersion"},
+		{name: "missing projects", raw: "{\"schemaVersion\":1}", reason: "InvalidSelection"},
+		{name: "null projects", raw: "{\"schemaVersion\":1,\"projects\":null}", reason: "InvalidSelection"},
+		{name: "multiple projects", raw: "{\"schemaVersion\":1,\"projects\":[{\"namespace\":\"one\"},{\"namespace\":\"two\"}]}", reason: "TooManyProjects"},
+		{name: "duplicate project", raw: "{\"schemaVersion\":1,\"projects\":[{\"namespace\":\"one\"},{\"namespace\":\"one\"}]}", reason: "DuplicateProject"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			selection, err := parseGlobalRegistrySelection(test.raw)
+			if test.reason != "" {
+				var typed *globalRegistryConditionError
+				if !errors.As(err, &typed) || typed.reason != test.reason {
+					t.Fatalf("parse error = %v, want reason %s", err, test.reason)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(selection.Projects) != test.count {
+				t.Fatalf("project count = %d, want %d", len(selection.Projects), test.count)
+			}
+		})
+	}
+}
+
+func TestValidateGlobalRegistrySelection(t *testing.T) {
+	for _, test := range []struct {
+		name, namespace, dashboard, wantReason string
+	}{
+		{name: "valid", namespace: "shared-data", dashboard: testDashboardNamespace},
+		{name: "invalid namespace", namespace: "Bad_Name", dashboard: testDashboardNamespace, wantReason: "IneligibleProject"},
+		{name: "reserved default", namespace: "default", dashboard: testDashboardNamespace, wantReason: "IneligibleProject"},
+		{name: "reserved kube prefix", namespace: "kube-tenant", dashboard: testDashboardNamespace, wantReason: "IneligibleProject"},
+		{name: "reserved openshift prefix", namespace: "openshift-tenant", dashboard: testDashboardNamespace, wantReason: "IneligibleProject"},
+		{name: "dashboard unavailable", namespace: "shared-data", wantReason: "ConfigurationUnavailable"},
+		{name: "dashboard namespace", namespace: testDashboardNamespace, dashboard: testDashboardNamespace, wantReason: "IneligibleProject"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			selection := &globalRegistrySelection{SchemaVersion: 1, Projects: []globalRegistryProject{{Namespace: test.namespace}}}
+			err := validateGlobalRegistrySelection(selection, test.dashboard)
+			if test.wantReason == "" && err != nil {
+				t.Fatal(err)
+			}
+			if test.wantReason != "" {
+				var typed *globalRegistryConditionError
+				if !errors.As(err, &typed) || typed.reason != test.wantReason {
+					t.Fatalf("validation error = %v, want reason %s", err, test.wantReason)
+				}
+			}
+		})
+	}
+}
+
+func TestGlobalRegistryUnsetIgnoresLabelsAndPreservesFeatureStoreConditions(t *testing.T) {
+	project := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "legacy-project", Labels: map[string]string{GlobalDataRegistryNamespaceLabel: "true"},
+	}, Status: corev1.NamespaceStatus{Phase: corev1.NamespaceActive}}
+	r, cl := newGlobalRegistryTestReconciler(t, project.Name)
 	if err := reconcileGlobalRegistry(t, r); err != nil {
 		t.Fatal(err)
 	}
-	ctx := context.Background()
-	var discovery rbacv1.Role
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: globalDiscoveryRoleName}, &discovery); err != nil {
+	expectGlobalBindingMissing(t, cl, project.Name, globalViewerBindingName)
+	expectGlobalBindingMissing(t, cl, project.Name, globalAdminBindingName)
+	status := readGlobalStatus(t, cl)
+	if status.State != "unset" || status.ObservedSelectionUID == "" || status.ObservedSelectionVersion == "" {
+		t.Fatalf("unexpected unset acknowledgment: %#v", status)
+	}
+	store := &feastdevv1.FeatureStore{}
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testBackendNamespace, Name: services.DataRegistryCRName}, store); err != nil {
 		t.Fatal(err)
 	}
-	wantRules := []rbacv1.PolicyRule{{
-		APIGroups: []string{""}, Resources: []string{"namespaces"},
-		ResourceNames: []string{ns.Name}, Verbs: []string{"get"},
-	}}
-	if !reflect.DeepEqual(discovery.Rules, wantRules) {
-		t.Fatalf("discovery rules = %#v, want %#v", discovery.Rules, wantRules)
+	if !apimeta.IsStatusConditionTrue(store.Status.Conditions, feastdevv1.ReadyType) ||
+		!apimeta.IsStatusConditionTrue(store.Status.Conditions, feastdevv1.RegistryReadyType) {
+		t.Fatalf("unrelated FeatureStore conditions were changed: %#v", store.Status.Conditions)
 	}
-	viewer := getGlobalBinding(t, cl, ns.Name, globalViewerBindingName)
-	if viewer.RoleRef.Name != services.DataRegistryViewerClusterRoleName {
-		t.Fatalf("viewer RoleRef = %#v", viewer.RoleRef)
+	if got := readGlobalCondition(t, cl); got.Reason != "Unset" || got.Status != metav1.ConditionTrue {
+		t.Fatalf("unexpected GlobalDataRegistry condition: %#v", got)
 	}
-	if got := []string{viewer.Subjects[0].Name, viewer.Subjects[1].Name, viewer.Subjects[2].Name}; !reflect.DeepEqual(got, []string{"admins", "analysts", "shared"}) {
-		t.Fatalf("viewer subjects = %v", got)
+}
+
+func TestGlobalRegistrySelectedProjectGrantsAndSelectionEditorRBAC(t *testing.T) {
+	r, cl := newGlobalRegistryTestReconciler(t, "shared-data")
+	setGlobalSelection(t, cl, "{\"schemaVersion\":1,\"projects\":[{\"namespace\":\"shared-data\"}]}")
+	if err := reconcileGlobalRegistry(t, r); err != nil {
+		t.Fatal(err)
 	}
-	admin := getGlobalBinding(t, cl, ns.Name, globalAdminBindingName)
-	if admin.RoleRef.Name != services.DataRegistryAdminClusterRoleName {
-		t.Fatalf("admin RoleRef = %#v", admin.RoleRef)
+	viewer := getGlobalBinding(t, cl, "shared-data", globalViewerBindingName)
+	admin := getGlobalBinding(t, cl, "shared-data", globalAdminBindingName)
+	if got := subjectNames(viewer.Subjects); !reflect.DeepEqual(got, []string{"admins", "analysts", "shared"}) {
+		t.Fatalf("reader groups = %v", got)
 	}
 	if got := []string{admin.Subjects[0].Name, admin.Subjects[1].Name}; !reflect.DeepEqual(got, []string{"admins", "shared"}) {
-		t.Fatalf("admin subjects = %v", got)
+		t.Fatalf("writer groups = %v", got)
 	}
-	discoveryBinding := getGlobalBinding(t, cl, ns.Name, globalDiscoveryBindingName)
-	if discoveryBinding.RoleRef.Kind != "Role" || discoveryBinding.RoleRef.Name != globalDiscoveryRoleName ||
-		!reflect.DeepEqual(discoveryBinding.Subjects, viewer.Subjects) {
-		t.Fatalf("discovery binding = %#v", discoveryBinding)
-	}
-	viewerVersion := viewer.ResourceVersion
-	if err := reconcileGlobalRegistry(t, r); err != nil {
-		t.Fatal(err)
-	}
-	if got := getGlobalBinding(t, cl, ns.Name, globalViewerBindingName).ResourceVersion; got != viewerVersion {
-		t.Fatalf("unchanged reconcile updated viewer binding: %s -> %s", viewerVersion, got)
+	expectGlobalBindingMissing(t, cl, "shared-data", "data-registry-global-discovery")
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "shared-data", Name: "data-registry-project-discovery"}, &rbacv1.Role{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("legacy discovery Role remains: %v", err)
 	}
 
-	// A curator binding created by an administrator is outside this controller's ownership.
-	manual := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "global-registry-curators", Namespace: ns.Name},
-		RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: services.DataRegistryAdminClusterRoleName}}
-	if err := cl.Create(ctx, manual); err != nil {
+	role := &rbacv1.Role{}
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testBackendNamespace, Name: globalSelectionAdminRoleName}, role); err != nil {
 		t.Fatal(err)
 	}
-	if err := reconcileGlobalRegistry(t, r); err != nil {
-		t.Fatal(err)
+	if len(role.Rules) != 1 || !reflect.DeepEqual(role.Rules[0].APIGroups, []string{""}) ||
+		!reflect.DeepEqual(role.Rules[0].Resources, []string{"configmaps"}) ||
+		!reflect.DeepEqual(role.Rules[0].ResourceNames, []string{globalSelectionConfigMapName}) ||
+		!reflect.DeepEqual(role.Rules[0].Verbs, []string{"get", "update", "patch"}) {
+		t.Fatalf("selection Role is broader than required: %#v", role.Rules)
 	}
-	current := &corev1.Namespace{}
-	if err := cl.Get(ctx, types.NamespacedName{Name: ns.Name}, current); err != nil {
-		t.Fatal(err)
+	binding := getGlobalBinding(t, cl, testBackendNamespace, globalSelectionAdminBindingName)
+	if len(binding.Subjects) != 2 || binding.Subjects[0].Name != "admins" || binding.Subjects[1].Name != "shared" {
+		t.Fatalf("selection editors are not Auth.adminGroups: %#v", binding.Subjects)
 	}
-	delete(current.Labels, GlobalDataRegistryNamespaceLabel)
-	if err := cl.Update(ctx, current); err != nil {
-		t.Fatal(err)
+	status := readGlobalStatus(t, cl)
+	condition := readGlobalCondition(t, cl)
+	if status.State != "ready" || len(status.Projects) != 1 || status.Projects[0].NamespaceUID != "project-uid-shared-data" {
+		t.Fatalf("unexpected ready acknowledgment: %#v", status)
 	}
-	// Simulate a restart after the label was removed while the operator was down.
-	restarted := &GlobalDataRegistryReconciler{Client: cl, APIReader: cl}
-	if err := reconcileGlobalRegistry(t, restarted); err != nil {
-		t.Fatal(err)
-	}
-	assertGlobalResourcesAbsent(t, cl, ns.Name)
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: manual.Name}, &rbacv1.RoleBinding{}); err != nil {
-		t.Fatalf("manual curator binding was removed: %v", err)
-	}
-	// The same relist restores grants after a human adds the label again.
-	if current.Labels == nil {
-		current.Labels = map[string]string{}
-	}
-	current.Labels[GlobalDataRegistryNamespaceLabel] = "true"
-	if err := cl.Update(ctx, current); err != nil {
-		t.Fatal(err)
-	}
-	if err := reconcileGlobalRegistry(t, r); err != nil {
-		t.Fatal(err)
-	}
-	getGlobalBinding(t, cl, ns.Name, globalViewerBindingName)
-}
-
-func TestGlobalRegistryReconcilesEveryLabeledNamespace(t *testing.T) {
-	first := labeledGlobalNamespace("global-one")
-	second := labeledGlobalNamespace("global-two")
-	r, cl := newGlobalRegistryTestReconciler(t, first)
-	if err := reconcileGlobalRegistry(t, r); err != nil {
-		t.Fatal(err)
-	}
-	firstViewer := getGlobalBinding(t, cl, first.Name, globalViewerBindingName)
-	if err := cl.Create(context.Background(), second); err != nil {
-		t.Fatal(err)
-	}
-	if err := reconcileGlobalRegistry(t, r); err != nil {
-		t.Fatal(err)
-	}
-	if got := getGlobalBinding(t, cl, first.Name, globalViewerBindingName).ResourceVersion; got != firstViewer.ResourceVersion {
-		t.Fatalf("adding another global project updated the first viewer binding: %s -> %s", firstViewer.ResourceVersion, got)
-	}
-	for _, ns := range []string{first.Name, second.Name} {
-		for _, name := range []string{globalViewerBindingName, globalAdminBindingName, globalDiscoveryBindingName} {
-			getGlobalBinding(t, cl, ns, name)
-		}
-		var discovery rbacv1.Role
-		if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: globalDiscoveryRoleName}, &discovery); err != nil {
-			t.Fatal(err)
-		}
-		if !reflect.DeepEqual(discovery.Rules[0].ResourceNames, []string{ns}) {
-			t.Fatalf("discovery Role in %s names %#v", ns, discovery.Rules[0].ResourceNames)
-		}
-	}
-
-	// A fresh reconciler discovers both projects without relying on watch events.
-	restarted := &GlobalDataRegistryReconciler{Client: cl, APIReader: cl}
-	if err := reconcileGlobalRegistry(t, restarted); err != nil {
-		t.Fatal(err)
-	}
-	current := &corev1.Namespace{}
-	if err := cl.Get(context.Background(), types.NamespacedName{Name: first.Name}, current); err != nil {
-		t.Fatal(err)
-	}
-	delete(current.Labels, GlobalDataRegistryNamespaceLabel)
-	if err := cl.Update(context.Background(), current); err != nil {
-		t.Fatal(err)
-	}
-	if err := reconcileGlobalRegistry(t, restarted); err != nil {
-		t.Fatal(err)
-	}
-	assertGlobalResourcesAbsent(t, cl, first.Name)
-	getGlobalBinding(t, cl, second.Name, globalViewerBindingName)
-}
-
-func TestGlobalRegistryAuthChangeAndDrift(t *testing.T) {
-	ns := labeledGlobalNamespace("global-ai-assets")
-	other := labeledGlobalNamespace("global-other")
-	r, cl := newGlobalRegistryTestReconciler(t, ns, other)
-	if err := reconcileGlobalRegistry(t, r); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	auth := &unstructured.Unstructured{}
-	auth.SetGroupVersionKind(globalAuthGVK)
-	if err := cl.Get(ctx, types.NamespacedName{Name: "auth"}, auth); err != nil {
-		t.Fatal(err)
-	}
-	if err := unstructured.SetNestedStringSlice(auth.Object, []string{"new-viewers"}, "spec", "allowedGroups"); err != nil {
-		t.Fatal(err)
-	}
-	if err := unstructured.SetNestedStringSlice(auth.Object, []string{"new-admins"}, "spec", "adminGroups"); err != nil {
-		t.Fatal(err)
-	}
-	if err := cl.Update(ctx, auth); err != nil {
-		t.Fatal(err)
-	}
-	if err := reconcileGlobalRegistry(t, r); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{ns.Name, other.Name} {
-		viewer := getGlobalBinding(t, cl, name, globalViewerBindingName)
-		if got := []string{viewer.Subjects[0].Name, viewer.Subjects[1].Name}; !reflect.DeepEqual(got, []string{"new-admins", "new-viewers"}) {
-			t.Fatalf("updated viewer subjects in %s = %v", name, got)
-		}
-		admin := getGlobalBinding(t, cl, name, globalAdminBindingName)
-		if len(admin.Subjects) != 1 || admin.Subjects[0].Name != "new-admins" {
-			t.Fatalf("updated admin subjects in %s = %#v", name, admin.Subjects)
-		}
-	}
-	viewer := getGlobalBinding(t, cl, ns.Name, globalViewerBindingName)
-	if err := cl.Delete(ctx, viewer); err != nil {
-		t.Fatal(err)
-	}
-	var role rbacv1.Role
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: globalDiscoveryRoleName}, &role); err != nil {
-		t.Fatal(err)
-	}
-	role.Rules[0].Verbs = []string{"list"}
-	if err := cl.Update(ctx, &role); err != nil {
-		t.Fatal(err)
-	}
-	if err := reconcileGlobalRegistry(t, r); err != nil {
-		t.Fatal(err)
-	}
-	getGlobalBinding(t, cl, ns.Name, globalViewerBindingName)
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: globalDiscoveryRoleName}, &role); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(role.Rules[0].Verbs, []string{"get"}) {
-		t.Fatalf("discovery Role drift was not repaired: %#v", role.Rules)
-	}
-
-	// An invalid Auth never leaves old group grants active.
-	if err := unstructured.SetNestedStringSlice(auth.Object, []string{"system:authenticated"}, "spec", "adminGroups"); err != nil {
-		t.Fatal(err)
-	}
-	if err := cl.Update(ctx, auth); err != nil {
-		t.Fatal(err)
-	}
-	if err := reconcileGlobalRegistry(t, r); err == nil {
-		t.Fatal("unsafe admin group should fail")
-	}
-	assertGlobalResourcesAbsent(t, cl, ns.Name)
-	assertGlobalResourcesAbsent(t, cl, other.Name)
-}
-
-func TestGlobalRegistryDoesNotAdoptAnUnownedBinding(t *testing.T) {
-	ns := labeledGlobalNamespace("global-ai-assets")
-	other := labeledGlobalNamespace("global-other")
-	r, cl := newGlobalRegistryTestReconciler(t, ns, other)
-	unowned := &rbacv1.RoleBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: globalViewerBindingName, Namespace: ns.Name},
-		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "other-role"},
-	}
-	if err := cl.Create(context.Background(), unowned); err != nil {
-		t.Fatal(err)
-	}
-	if err := reconcileGlobalRegistry(t, r); err == nil {
-		t.Fatal("unowned binding collision should fail")
-	}
-	got := getGlobalBinding(t, cl, ns.Name, globalViewerBindingName)
-	if got.RoleRef.Name != "other-role" {
-		t.Fatalf("unowned RoleBinding was changed: %#v", got.RoleRef)
-	}
-	getGlobalBinding(t, cl, other.Name, globalViewerBindingName)
-}
-
-func TestGlobalRegistryCleanupFailureDoesNotBlockValidProject(t *testing.T) {
-	stale := labeledGlobalNamespace("global-stale")
-	valid := labeledGlobalNamespace("global-valid")
-	r, cl := newGlobalRegistryTestReconciler(t, stale)
-	if err := reconcileGlobalRegistry(t, r); err != nil {
-		t.Fatal(err)
-	}
-
-	ctx := context.Background()
-	current := &corev1.Namespace{}
-	if err := cl.Get(ctx, types.NamespacedName{Name: stale.Name}, current); err != nil {
-		t.Fatal(err)
-	}
-	delete(current.Labels, GlobalDataRegistryNamespaceLabel)
-	if err := cl.Update(ctx, current); err != nil {
-		t.Fatal(err)
-	}
-	deleteClient := &globalRegistryFailDeleteClient{Client: cl, namespace: stale.Name, name: globalViewerBindingName}
-	// This project must require new work, otherwise an early return after the
-	// cleanup error can pass by finding grants from the initial reconciliation.
-	if err := cl.Create(ctx, valid); err != nil {
-		t.Fatal(err)
-	}
-	r.Client = deleteClient
-	if err := reconcileGlobalRegistry(t, r); err == nil {
-		t.Fatal("injected cleanup error should be reported")
-	}
-	if !deleteClient.sawDeletePreconditions {
-		t.Fatal("managed RoleBinding deletion should include UID and resourceVersion preconditions")
-	}
-
-	// The failed deletion is reported, but cleanup continues for the stale
-	// project and reconciliation still grants the other valid project.
-	getGlobalBinding(t, cl, stale.Name, globalViewerBindingName)
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: stale.Name, Name: globalAdminBindingName}, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("stale admin binding should be deleted despite another deletion error, got %v", err)
-	}
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: stale.Name, Name: globalDiscoveryRoleName}, &rbacv1.Role{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("stale discovery Role should be deleted despite a binding deletion error, got %v", err)
-	}
-	getGlobalBinding(t, cl, valid.Name, globalViewerBindingName)
-}
-
-func TestGlobalRegistryDiscoveryRoleFailureWithdrawsOwnedBindings(t *testing.T) {
-	blocked := labeledGlobalNamespace("global-blocked")
-	valid := labeledGlobalNamespace("global-valid")
-	r, cl := newGlobalRegistryTestReconciler(t, blocked, valid)
-	if err := reconcileGlobalRegistry(t, r); err != nil {
-		t.Fatal(err)
-	}
-
-	ctx := context.Background()
-	var role rbacv1.Role
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: blocked.Name, Name: globalDiscoveryRoleName}, &role); err != nil {
-		t.Fatal(err)
-	}
-	labels := role.GetLabels()
-	delete(labels, services.ManagedByLabelKey)
-	delete(labels, globalRegistryManagedLabel)
-	role.SetLabels(labels)
-	if err := cl.Update(ctx, &role); err != nil {
-		t.Fatal(err)
-	}
-	manual := &rbacv1.RoleBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: "global-registry-curators", Namespace: blocked.Name},
-		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "curator"},
-	}
-	if err := cl.Create(ctx, manual); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := reconcileGlobalRegistry(t, r); err == nil {
-		t.Fatal("unowned discovery Role collision should be reported")
-	}
-	for _, name := range []string{globalDiscoveryBindingName, globalViewerBindingName, globalAdminBindingName} {
-		if err := cl.Get(ctx, types.NamespacedName{Namespace: blocked.Name, Name: name}, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
-			t.Errorf("owned RoleBinding %s/%s should be withdrawn after discovery Role failure, got %v", blocked.Name, name, err)
-		}
-	}
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: blocked.Name, Name: manual.Name}, &rbacv1.RoleBinding{}); err != nil {
-		t.Errorf("manual curator binding should be preserved: %v", err)
-	}
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: valid.Name, Name: globalViewerBindingName}, &rbacv1.RoleBinding{}); err != nil {
-		t.Errorf("discovery Role failure in one project should not block another: %v", err)
+	if status.ConditionFingerprint != conditionFingerprint(condition) {
+		t.Fatalf("ack fingerprint does not match FeatureStore condition: %s vs %s", status.ConditionFingerprint, conditionFingerprint(condition))
 	}
 }
 
-func TestGlobalRegistryWithholdsGrantsWithoutValidDesignationOrAuth(t *testing.T) {
-	ns := labeledGlobalNamespace("global-ai-assets")
-	r, cl := newGlobalRegistryTestReconciler(t, ns)
+func TestGlobalRegistryMovesOnlyTheSelectedCatalogGrant(t *testing.T) {
+	r, cl := newGlobalRegistryTestReconciler(t, "project-a", "project-b")
+	setGlobalSelection(t, cl, "{\"schemaVersion\":1,\"projects\":[{\"namespace\":\"project-a\"}]}")
 	if err := reconcileGlobalRegistry(t, r); err != nil {
 		t.Fatal(err)
 	}
-	ctx := context.Background()
-	current := &corev1.Namespace{}
-	if err := cl.Get(ctx, types.NamespacedName{Name: ns.Name}, current); err != nil {
+	setGlobalSelection(t, cl, "{\"schemaVersion\":1,\"projects\":[{\"namespace\":\"project-b\"}]}")
+	if err := reconcileGlobalRegistry(t, r); err != nil {
 		t.Fatal(err)
 	}
-	current.Labels[GlobalDataRegistryNamespaceLabel] = "wrong-name"
-	if err := cl.Update(ctx, current); err != nil {
-		t.Fatal(err)
+	expectGlobalBindingMissing(t, cl, "project-a", globalViewerBindingName)
+	expectGlobalBindingMissing(t, cl, "project-a", globalAdminBindingName)
+	getGlobalBinding(t, cl, "project-b", globalViewerBindingName)
+	getGlobalBinding(t, cl, "project-b", globalAdminBindingName)
+	if got := readGlobalStatus(t, cl); got.Projects[0].Namespace != "project-b" {
+		t.Fatalf("status still reports old project: %#v", got)
 	}
-	if err := reconcileGlobalRegistry(t, r); err == nil {
-		t.Fatal("malformed designation should report an error")
-	}
-	assertGlobalResourcesAbsent(t, cl, ns.Name)
+}
 
-	current.Labels[GlobalDataRegistryNamespaceLabel] = "true"
-	if err := cl.Update(ctx, current); err != nil {
+func TestGlobalRegistrySelectionChangeDuringReconcileClearsStaleGrant(t *testing.T) {
+	r, cl := newGlobalRegistryTestReconciler(t, "project-a", "project-b")
+	selection := setGlobalSelection(t, cl, `{"schemaVersion":1,"projects":[{"namespace":"project-a"}]}`)
+	if err := reconcileGlobalRegistry(t, r); err != nil {
 		t.Fatal(err)
 	}
+	snapshot, err := r.readStatusSnapshot(context.Background(), testBackendNamespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setGlobalSelection(t, cl, `{"schemaVersion":1,"projects":[{"namespace":"project-b"}]}`)
+	err = r.acknowledge(context.Background(), testBackendNamespace, selection, snapshot,
+		readGlobalStatus(t, cl), metav1.ConditionTrue, "Ready", "stale project selection")
+	if err == nil {
+		t.Fatal("expected stale selection acknowledgment to request a retry")
+	}
+	expectGlobalBindingMissing(t, cl, "project-a", globalViewerBindingName)
+	expectGlobalBindingMissing(t, cl, "project-a", globalAdminBindingName)
+	if condition := readGlobalCondition(t, cl); condition.Reason != "SelectionChanged" {
+		t.Fatalf("unexpected condition after selection race: %#v", condition)
+	}
+	if err := reconcileGlobalRegistry(t, r); err != nil {
+		t.Fatal(err)
+	}
+	getGlobalBinding(t, cl, "project-b", globalViewerBindingName)
+}
+
+func TestGlobalRegistryRejectsInvalidDirectSelectionAndCleansOwnedGrants(t *testing.T) {
+	r, cl := newGlobalRegistryTestReconciler(t, "project-a", "project-b")
+	setGlobalSelection(t, cl, "{\"schemaVersion\":1,\"projects\":[{\"namespace\":\"project-a\"}]}")
+	if err := reconcileGlobalRegistry(t, r); err != nil {
+		t.Fatal(err)
+	}
+	setGlobalSelection(t, cl, "{\"schemaVersion\":1,\"projects\":[{\"namespace\":\"project-a\"},{\"namespace\":\"project-b\"}]}")
+	if err := reconcileGlobalRegistry(t, r); err != nil {
+		t.Fatal(err)
+	}
+	expectGlobalBindingMissing(t, cl, "project-a", globalViewerBindingName)
+	expectGlobalBindingMissing(t, cl, "project-a", globalAdminBindingName)
+	expectGlobalBindingMissing(t, cl, "project-b", globalViewerBindingName)
+	status := readGlobalStatus(t, cl)
+	if status.State != "error" || status.LastApproved == nil || status.LastApproved.Namespace != "project-a" {
+		t.Fatalf("error acknowledgment lost approval history: %#v", status)
+	}
+	condition := readGlobalCondition(t, cl)
+	if condition.Reason != "TooManyProjects" || condition.Status != metav1.ConditionFalse {
+		t.Fatalf("unexpected invalid-selection condition: %#v", condition)
+	}
+}
+
+func TestGlobalRegistryReconcilesAuthGroups(t *testing.T) {
+	r, cl := newGlobalRegistryTestReconciler(t, "shared-data")
+	setGlobalSelection(t, cl, "{\"schemaVersion\":1,\"projects\":[{\"namespace\":\"shared-data\"}]}")
+	if err := reconcileGlobalRegistry(t, r); err != nil {
+		t.Fatal(err)
+	}
+	setTestAuthGroups(t, cl, []string{"new-readers"}, []string{"new-admins"})
+	if err := reconcileGlobalRegistry(t, r); err != nil {
+		t.Fatal(err)
+	}
+	viewer := getGlobalBinding(t, cl, "shared-data", globalViewerBindingName)
+	if len(viewer.Subjects) != 2 || viewer.Subjects[0].Name != "new-admins" || viewer.Subjects[1].Name != "new-readers" {
+		t.Fatalf("reader groups did not follow Auth: %#v", viewer.Subjects)
+	}
+	admin := getGlobalBinding(t, cl, "shared-data", globalAdminBindingName)
+	if len(admin.Subjects) != 1 || admin.Subjects[0].Name != "new-admins" {
+		t.Fatalf("writer groups did not follow Auth: %#v", admin.Subjects)
+	}
+	editor := getGlobalBinding(t, cl, testBackendNamespace, globalSelectionAdminBindingName)
+	if len(editor.Subjects) != 1 || editor.Subjects[0].Name != "new-admins" {
+		t.Fatalf("selection editor groups did not follow Auth: %#v", editor.Subjects)
+	}
+}
+
+func TestGlobalRegistryAuthUnavailableRemovesAllManagedAccess(t *testing.T) {
+	r, cl := newGlobalRegistryTestReconciler(t, "shared-data")
+	setGlobalSelection(t, cl, "{\"schemaVersion\":1,\"projects\":[{\"namespace\":\"shared-data\"}]}")
 	if err := reconcileGlobalRegistry(t, r); err != nil {
 		t.Fatal(err)
 	}
 	auth := &unstructured.Unstructured{}
 	auth.SetGroupVersionKind(globalAuthGVK)
-	if err := cl.Get(ctx, types.NamespacedName{Name: "auth"}, auth); err != nil {
-		t.Fatal(err)
-	}
-	if err := cl.Delete(ctx, auth); err != nil {
-		t.Fatal(err)
-	}
-	if err := reconcileGlobalRegistry(t, r); err != nil {
-		t.Fatalf("missing Auth should withhold grants and retry: %v", err)
-	}
-	assertGlobalResourcesAbsent(t, cl, ns.Name)
-}
-
-func TestGlobalRegistryInvalidProjectDoesNotBlockOtherGlobalProjects(t *testing.T) {
-	invalid := labeledGlobalNamespace("global-invalid")
-	valid := labeledGlobalNamespace("global-valid")
-	r, cl := newGlobalRegistryTestReconciler(t, invalid, valid)
-	if err := reconcileGlobalRegistry(t, r); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	current := &corev1.Namespace{}
-	if err := cl.Get(ctx, types.NamespacedName{Name: invalid.Name}, current); err != nil {
-		t.Fatal(err)
-	}
-	current.Labels[GlobalDataRegistryNamespaceLabel] = "wrong-name"
-	if err := cl.Update(ctx, current); err != nil {
-		t.Fatal(err)
-	}
-	if err := reconcileGlobalRegistry(t, r); err == nil {
-		t.Fatal("malformed designation should report an error")
-	}
-	assertGlobalResourcesAbsent(t, cl, invalid.Name)
-	getGlobalBinding(t, cl, valid.Name, globalViewerBindingName)
-
-	current.Labels[GlobalDataRegistryNamespaceLabel] = "true"
-	if err := cl.Update(ctx, current); err != nil {
+	auth.SetName("auth")
+	if err := cl.Delete(context.Background(), auth); err != nil {
 		t.Fatal(err)
 	}
 	if err := reconcileGlobalRegistry(t, r); err != nil {
 		t.Fatal(err)
 	}
-	getGlobalBinding(t, cl, invalid.Name, globalViewerBindingName)
-}
-
-func TestGlobalRegistryMovesOnlyOperatorOwnedGrants(t *testing.T) {
-	first := labeledGlobalNamespace("global-one")
-	second := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "global-two"}}
-	r, cl := newGlobalRegistryTestReconciler(t, first, second)
-	if err := reconcileGlobalRegistry(t, r); err != nil {
-		t.Fatal(err)
+	expectGlobalBindingMissing(t, cl, "shared-data", globalViewerBindingName)
+	expectGlobalBindingMissing(t, cl, "shared-data", globalAdminBindingName)
+	expectGlobalBindingMissing(t, cl, testBackendNamespace, globalSelectionAdminBindingName)
+	if status := readGlobalStatus(t, cl); status.State != "error" || status.LastApproved == nil {
+		t.Fatalf("Auth failure was not acknowledged while retaining approval history: %#v", status)
 	}
-	ctx := context.Background()
-	firstCurrent := &corev1.Namespace{}
-	secondCurrent := &corev1.Namespace{}
-	if err := cl.Get(ctx, types.NamespacedName{Name: first.Name}, firstCurrent); err != nil {
-		t.Fatal(err)
-	}
-	if err := cl.Get(ctx, types.NamespacedName{Name: second.Name}, secondCurrent); err != nil {
-		t.Fatal(err)
-	}
-	delete(firstCurrent.Labels, GlobalDataRegistryNamespaceLabel)
-	if err := cl.Update(ctx, firstCurrent); err != nil {
-		t.Fatal(err)
-	}
-	secondCurrent.Labels = map[string]string{GlobalDataRegistryNamespaceLabel: "true"}
-	if err := cl.Update(ctx, secondCurrent); err != nil {
-		t.Fatal(err)
-	}
-	if err := reconcileGlobalRegistry(t, r); err != nil {
-		t.Fatal(err)
-	}
-	assertGlobalResourcesAbsent(t, cl, first.Name)
-	getGlobalBinding(t, cl, second.Name, globalViewerBindingName)
-	var discovery rbacv1.Role
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: second.Name, Name: globalDiscoveryRoleName}, &discovery); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(discovery.Rules[0].ResourceNames, []string{second.Name}) {
-		t.Fatalf("moved discovery Role still names old project: %#v", discovery.Rules)
+	if condition := readGlobalCondition(t, cl); condition.Reason != "AuthUnavailable" {
+		t.Fatalf("unexpected Auth failure condition: %#v", condition)
 	}
 }
 
-func TestGlobalRegistryRevokesGrantsWhenRegistryIsDisabled(t *testing.T) {
-	ns := labeledGlobalNamespace("global-ai-assets")
-	r, cl := newGlobalRegistryTestReconciler(t, ns)
+func TestGlobalRegistryMissingAcknowledgmentRequiresLaterSelectionUpdate(t *testing.T) {
+	r, cl := newGlobalRegistryTestReconciler(t, "shared-data")
+	if err := cl.Delete(context.Background(), &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Name: globalStatusConfigMapName, Namespace: testBackendNamespace,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	selection := setGlobalSelection(t, cl, "{\"schemaVersion\":1,\"projects\":[{\"namespace\":\"shared-data\"}]}")
 	if err := reconcileGlobalRegistry(t, r); err != nil {
 		t.Fatal(err)
 	}
-	ctx := context.Background()
-	var registry feastdevv1.FeatureStore
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: "rhoai-data-registry", Name: services.DataRegistryCRName}, &registry); err != nil {
-		t.Fatal(err)
+	status := readGlobalStatus(t, cl)
+	if status.State != "error" || status.ReapprovalRequired == nil ||
+		status.ReapprovalRequired.SelectionResourceVersion != selection.ResourceVersion {
+		t.Fatalf("missing history was not blocked: %#v", status)
 	}
-	delete(registry.Annotations, services.DataRegistryAnnotation)
-	if err := cl.Update(ctx, &registry); err != nil {
-		t.Fatal(err)
-	}
+	expectGlobalBindingMissing(t, cl, "shared-data", globalViewerBindingName)
 	if err := reconcileGlobalRegistry(t, r); err != nil {
 		t.Fatal(err)
 	}
-	assertGlobalResourcesAbsent(t, cl, ns.Name)
+	expectGlobalBindingMissing(t, cl, "shared-data", globalAdminBindingName)
+
+	setGlobalSelection(t, cl, "{\"schemaVersion\":1,\"projects\":[{\"namespace\":\"shared-data\"}]}")
+	if err := reconcileGlobalRegistry(t, r); err != nil {
+		t.Fatal(err)
+	}
+	if status := readGlobalStatus(t, cl); status.State != "ready" || status.ReapprovalRequired != nil {
+		t.Fatalf("later selection update did not reapprove: %#v", status)
+	}
+	getGlobalBinding(t, cl, "shared-data", globalViewerBindingName)
 }
 
-func TestGlobalRegistryRevokesGrantsWhenNamespaceTerminates(t *testing.T) {
-	ns := labeledGlobalNamespace("global-ai-assets")
-	ns.Finalizers = []string{"test.example/finalizer"}
-	other := labeledGlobalNamespace("global-other")
-	r, cl := newGlobalRegistryTestReconciler(t, ns, other)
+func TestGlobalRegistryNamespaceUIDReplacementRequiresReapproval(t *testing.T) {
+	r, cl := newGlobalRegistryTestReconciler(t, "shared-data")
+	setGlobalSelection(t, cl, "{\"schemaVersion\":1,\"projects\":[{\"namespace\":\"shared-data\"}]}")
 	if err := reconcileGlobalRegistry(t, r); err != nil {
 		t.Fatal(err)
 	}
-	ctx := context.Background()
-	current := &corev1.Namespace{}
-	if err := cl.Get(ctx, types.NamespacedName{Name: ns.Name}, current); err != nil {
+	old := &corev1.Namespace{}
+	if err := cl.Get(context.Background(), types.NamespacedName{Name: "shared-data"}, old); err != nil {
 		t.Fatal(err)
 	}
-	if err := cl.Delete(ctx, current); err != nil {
+	if err := cl.Delete(context.Background(), old); err != nil {
 		t.Fatal(err)
 	}
-	if err := reconcileGlobalRegistry(t, r); err == nil {
-		t.Fatal("terminating global namespace should report an error")
+	replacement := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "shared-data", UID: types.UID("project-uid-replacement")},
+		Status: corev1.NamespaceStatus{Phase: corev1.NamespaceActive}}
+	if err := cl.Create(context.Background(), replacement); err != nil {
+		t.Fatal(err)
 	}
-	assertGlobalResourcesAbsent(t, cl, ns.Name)
-	getGlobalBinding(t, cl, other.Name, globalViewerBindingName)
+	if err := reconcileGlobalRegistry(t, r); err != nil {
+		t.Fatal(err)
+	}
+	status := readGlobalStatus(t, cl)
+	if status.State != "error" || status.ReapprovalRequired == nil ||
+		status.ReapprovalRequired.NamespaceUID != string(replacement.UID) {
+		t.Fatalf("replacement Namespace was not blocked: %#v", status)
+	}
+	if condition := readGlobalCondition(t, cl); condition.Reason != "UIDChanged" {
+		t.Fatalf("unexpected replacement condition: %#v", condition)
+	}
+	expectGlobalBindingMissing(t, cl, "shared-data", globalViewerBindingName)
+	if err := reconcileGlobalRegistry(t, r); err != nil {
+		t.Fatal(err)
+	}
+	expectGlobalBindingMissing(t, cl, "shared-data", globalViewerBindingName)
+
+	setGlobalSelection(t, cl, "{\"schemaVersion\":1,\"projects\":[{\"namespace\":\"shared-data\"}]}")
+	if err := reconcileGlobalRegistry(t, r); err != nil {
+		t.Fatal(err)
+	}
+	if status := readGlobalStatus(t, cl); status.State != "ready" || status.LastApproved.NamespaceUID != string(replacement.UID) {
+		t.Fatalf("reapproved selection did not become ready: %#v", status)
+	}
+}
+
+func TestGlobalRegistryMissingSelectionFailsClosedWithoutRecreatingIt(t *testing.T) {
+	r, cl := newGlobalRegistryTestReconciler(t, "shared-data")
+	setGlobalSelection(t, cl, "{\"schemaVersion\":1,\"projects\":[{\"namespace\":\"shared-data\"}]}")
+	if err := reconcileGlobalRegistry(t, r); err != nil {
+		t.Fatal(err)
+	}
+	selection := &corev1.ConfigMap{}
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testBackendNamespace, Name: globalSelectionConfigMapName}, selection); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Delete(context.Background(), selection); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileGlobalRegistry(t, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testBackendNamespace, Name: globalSelectionConfigMapName}, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("runtime-deleted selection ConfigMap was recreated: %v", err)
+	}
+	expectGlobalBindingMissing(t, cl, "shared-data", globalViewerBindingName)
+	if condition := readGlobalCondition(t, cl); condition.Reason != "SelectionConfigMapMissing" {
+		t.Fatalf("unexpected missing-selection condition: %#v", condition)
+	}
+}
+
+func TestGlobalRegistryCleansLegacyOwnedDiscoveryButPreservesManualBinding(t *testing.T) {
+	r, cl := newGlobalRegistryTestReconciler(t, "legacy-a", "legacy-b")
+	legacyRole := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "data-registry-project-discovery", Namespace: "legacy-a", Labels: globalRegistryLabels()}}
+	if err := cl.Create(context.Background(), legacyRole); err != nil {
+		t.Fatal(err)
+	}
+	legacyBinding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "data-registry-global-discovery", Namespace: "legacy-a", Labels: globalRegistryLabels()}}
+	manual := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "manual-curator", Namespace: "legacy-b"}}
+	if err := cl.Create(context.Background(), legacyBinding); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Create(context.Background(), manual); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileGlobalRegistry(t, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "legacy-a", Name: "data-registry-project-discovery"}, &rbacv1.Role{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("legacy discovery Role was not removed: %v", err)
+	}
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "legacy-a", Name: "data-registry-global-discovery"}, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("legacy discovery binding was not removed: %v", err)
+	}
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "legacy-b", Name: "manual-curator"}, &rbacv1.RoleBinding{}); err != nil {
+		t.Fatalf("manual RoleBinding was removed: %v", err)
+	}
+}
+
+func TestGlobalRegistryRequiresAnExistingActiveNamespace(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		project  string
+		phase    corev1.NamespacePhase
+		createNS bool
+	}{
+		{name: "missing namespace", project: "missing-project"},
+		{name: "terminating namespace", project: "shared-data", phase: corev1.NamespaceTerminating, createNS: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var names []string
+			if test.createNS {
+				names = append(names, test.project)
+			}
+			r, cl := newGlobalRegistryTestReconciler(t, names...)
+			if test.createNS {
+				namespace := &corev1.Namespace{}
+				if err := cl.Get(context.Background(), types.NamespacedName{Name: test.project}, namespace); err != nil {
+					t.Fatal(err)
+				}
+				namespace.Status.Phase = test.phase
+				if err := cl.Status().Update(context.Background(), namespace); err != nil {
+					t.Fatal(err)
+				}
+			}
+			setGlobalSelection(t, cl, fmt.Sprintf("{\"schemaVersion\":1,\"projects\":[{\"namespace\":%q}]}", test.project))
+			if err := reconcileGlobalRegistry(t, r); err != nil {
+				t.Fatal(err)
+			}
+			expectGlobalBindingMissing(t, cl, test.project, globalViewerBindingName)
+			if condition := readGlobalCondition(t, cl); condition.Reason != "IneligibleProject" || condition.Status != metav1.ConditionFalse {
+				t.Fatalf("unexpected invalid namespace condition: %#v", condition)
+			}
+		})
+	}
 }

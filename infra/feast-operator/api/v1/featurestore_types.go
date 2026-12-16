@@ -1195,6 +1195,11 @@ type FeatureStoreStatus struct {
 	ScalingStatus *ScalingStatus `json:"scalingStatus,omitempty"`
 }
 
+// GlobalDataRegistryConditionType identifies the operator-owned condition for
+// the Data Registry global project selection. This is a condition type only;
+// it adds no FeatureStore spec or status field.
+const GlobalDataRegistryConditionType = "GlobalDataRegistry"
+
 // ScalingStatus reports the observed scaling state.
 type ScalingStatus struct {
 	// CurrentReplicas is the current number of pod replicas.

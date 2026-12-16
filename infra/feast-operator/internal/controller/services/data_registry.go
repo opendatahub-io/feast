@@ -28,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -157,6 +158,9 @@ func (feast *FeastServices) deployDataRegistry() error {
 	if !feast.isDataRegistryEnabled() {
 		return feast.CleanupDataRegistry()
 	}
+	if err := feast.ensureGlobalProjectSelectionConfigMap(); err != nil {
+		return err
+	}
 
 	// Ensure the finalizer is present so that cluster-scoped resources are
 	// cleaned up even if the operator pod restarts between the CR deletion and
@@ -193,6 +197,35 @@ func (feast *FeastServices) deployDataRegistry() error {
 	if err := feast.createOrDeleteDataRegistryServiceMonitor(); err != nil {
 		logger := log.FromContext(feast.Handler.Context)
 		logger.Error(err, "Failed to apply Data Registry ServiceMonitor; continuing without metrics scrape")
+	}
+	return nil
+}
+
+// ensureGlobalProjectSelectionConfigMap bootstraps the selection object once
+// while the Data Registry FeatureStore is first installed. The condition is a
+// durable marker that prevents a later runtime deletion from silently
+// recreating an empty selection. Existing administrator data is never changed.
+func (feast *FeastServices) ensureGlobalProjectSelectionConfigMap() error {
+	cr := feast.Handler.FeatureStore
+	if apimeta.FindStatusCondition(cr.Status.Conditions, feastdevv1.GlobalDataRegistryConditionType) != nil {
+		return nil
+	}
+	key := types.NamespacedName{Namespace: cr.Namespace, Name: "data-registry-global-project-selection"}
+	current := &corev1.ConfigMap{}
+	if err := feast.Handler.Client.Get(feast.Handler.Context, key, current); err == nil {
+		return nil
+	} else if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("read global project selection ConfigMap: %w", err)
+	}
+	selection := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: key.Name, Namespace: key.Namespace,
+			Labels: map[string]string{"app.kubernetes.io/managed-by": "feast-operator"},
+		},
+		Data: map[string]string{"selection.json": `{"schemaVersion":1,"projects":[]}`},
+	}
+	if err := feast.Handler.Client.Create(feast.Handler.Context, selection); err != nil && !apierrors.IsAlreadyExists(err) {
+		return fmt.Errorf("create global project selection ConfigMap: %w", err)
 	}
 	return nil
 }
