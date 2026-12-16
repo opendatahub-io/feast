@@ -74,6 +74,9 @@ func runGlobalRegistryPermissionMatrix(ctx SpecContext) {
 		data, err := runKubectl("get", resource.kind, resource.name, "--ignore-not-found=true", "-o", "name")
 		Expect(err).NotTo(HaveOccurred())
 		if outputHasResources(data) {
+			if resource.kind == "crd" && globalRegistryAuthCRDInstalledBySuite {
+				continue
+			}
 			skipGlobalRegistryTest("permission matrix requires a disposable cluster without platform Auth or a registry namespace")
 		}
 	}
@@ -106,8 +109,10 @@ func runGlobalRegistryPermissionMatrix(ctx SpecContext) {
 	DeferCleanup(func() {
 		deleteKubectlResourceWithTimeout(kubectlCRDCleanupTimeout, "crd", globalRegistryAuthCRD, "--ignore-not-found=true", "--wait=true", "--timeout=60s")
 	})
-	applyKubectlFile("test/e2e/testdata/global_registry_auth_crd.yaml")
-	kubectl("wait", "--for=condition=Established", "--timeout=25s", "crd/"+globalRegistryAuthCRD)
+	if !globalRegistryAuthCRDInstalledBySuite {
+		applyKubectlFile("test/e2e/testdata/global_registry_auth_crd.yaml")
+		kubectl("wait", "--for=condition=Established", "--timeout=25s", "crd/"+globalRegistryAuthCRD)
+	}
 	f.viewer = f.newPersona(suffix + "-viewer")
 	f.admin = f.newPersona(suffix + "-admin")
 	f.outsider = f.newPersona(suffix + "-outsider")

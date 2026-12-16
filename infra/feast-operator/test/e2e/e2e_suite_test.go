@@ -27,12 +27,20 @@ import (
 )
 
 var _ = BeforeSuite(func() {
+	if os.Getenv("FEAST_GLOBAL_REGISTRY_E2E_REQUIRED") == "true" {
+		prepareGlobalRegistryAuthCRD()
+	}
 	if _, isRunOnOpenShiftCI := os.LookupEnv("RUN_ON_OPENSHIFT_CI"); !isRunOnOpenShiftCI {
 		utils.DeployOperatorFromCode("/test/e2e", false)
 	}
 })
 
 var _ = AfterSuite(func() {
+	if globalRegistryAuthCRDInstalledBySuite {
+		deleteKubectlResourceWithTimeout(kubectlCRDCleanupTimeout, "crd", globalRegistryAuthCRD,
+			"--ignore-not-found=true", "--wait=true", "--timeout=60s")
+		globalRegistryAuthCRDInstalledBySuite = false
+	}
 	if _, isRunOnOpenShiftCI := os.LookupEnv("RUN_ON_OPENSHIFT_CI"); !isRunOnOpenShiftCI {
 		utils.DeleteOperatorDeployment("/test/e2e")
 	}

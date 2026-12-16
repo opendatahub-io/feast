@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/feast-dev/feast/infra/feast-operator/internal/controller/capabilities"
 	"github.com/feast-dev/feast/infra/feast-operator/internal/controller/services"
 	"github.com/feast-dev/feast/infra/feast-operator/test/utils"
 	. "github.com/onsi/ginkgo/v2"
@@ -45,6 +46,8 @@ const (
 	kubectlFeatureStoreCleanupTimeout = 210 * time.Second
 	kubectlNamespaceCleanupTimeout    = 210 * time.Second
 )
+
+var globalRegistryAuthCRDInstalledBySuite bool
 
 type authGroups struct {
 	Spec struct {
@@ -68,6 +71,35 @@ var _ = Describe("global Data Registry controller", Label("global-registry"), fu
 		runGlobalRegistryPermissionMatrix(ctx)
 	}, SpecTimeout(15*time.Minute))
 })
+
+func prepareGlobalRegistryAuthCRD() {
+	for _, resource := range []struct{ kind, name string }{
+		{"crd", globalRegistryAuthCRD},
+		{"namespace", globalRegistryBackend},
+	} {
+		data, err := runKubectl("get", resource.kind, resource.name, "--ignore-not-found=true", "-o", "name")
+		Expect(err).NotTo(HaveOccurred())
+		if outputHasResources(data) {
+			skipGlobalRegistryTest("permission matrix requires a disposable cluster without platform Auth or a registry namespace")
+		}
+	}
+	managerNamespace, err := runKubectl("get", "namespace", utils.FeastControllerNamespace, "--ignore-not-found=true", "-o", "name")
+	Expect(err).NotTo(HaveOccurred())
+	if outputHasResources(managerNamespace) {
+		configData, err := runKubectl("get", "configmap", capabilities.ConfigMapName, "-n", utils.FeastControllerNamespace,
+			"--ignore-not-found=true", "-o", "name")
+		Expect(err).NotTo(HaveOccurred())
+		if outputHasResources(configData) {
+			skipGlobalRegistryTest("permission matrix must not change existing platform capabilities")
+		}
+	}
+
+	// Install the test Auth API before manager startup so controller-runtime can
+	// discover it and register the Auth watch used by this permission matrix.
+	applyKubectlFile("test/e2e/testdata/global_registry_auth_crd.yaml")
+	globalRegistryAuthCRDInstalledBySuite = true
+	kubectl("wait", "--for=condition=Established", "--timeout=25s", "crd/"+globalRegistryAuthCRD)
+}
 
 func assertGlobalRegistryTestClusterIsIsolated() {
 	By("checking that the temporary registry fixture cannot affect existing platform grants")
