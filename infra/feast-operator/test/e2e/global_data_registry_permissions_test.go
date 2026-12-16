@@ -208,8 +208,8 @@ func runGlobalRegistryPermissionMatrix(ctx SpecContext) {
 	f.expectGrantsFor(f.projects[0], []string{f.viewer.group}, []string{f.admin.group})
 	f.openProxy()
 	f.expectRead(f.viewer, f.projects[0], http.StatusOK)
-	deleteKubectlResourceWithTimeout(kubectlFeatureStoreCleanupTimeout, "configmap", capabilities.ConfigMapName, "-n", utils.FeastControllerNamespace, "--timeout=180s")
 
+	// Keep capabilities enabled through the annotation and backend deletion checks below.
 	By("revoking grants when the backend annotation is disabled and restored")
 	kubectl("annotate", "featurestore", services.DataRegistryCRName, "-n", globalRegistryBackend, services.DataRegistryAnnotation+"-")
 	f.expectNoGrants()
