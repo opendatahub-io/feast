@@ -102,11 +102,11 @@ func (r *GlobalDataRegistryReconciler) Reconcile(ctx context.Context, _ ctrl.Req
 	result := ctrl.Result{RequeueAfter: globalRegistryRequeueAfter}
 	caps, err := capabilities.Load(ctx, r.reader())
 	if err != nil {
-		_ = r.cleanupCatalogGrants(ctx, "")
-		if caps.DataRegistryNamespace != "" {
-			_ = r.cleanupSelectionEditor(ctx, caps.DataRegistryNamespace)
-		}
-		return result, fmt.Errorf("read Data Registry capabilities: %w", err)
+		cleanupErr := errors.Join(
+			r.cleanupCatalogGrants(ctx, ""),
+			r.cleanupSelectionEditorEverywhere(ctx),
+		)
+		return result, errors.Join(fmt.Errorf("read Data Registry capabilities: %w", err), cleanupErr)
 	}
 	if !caps.DataRegistryEnabled {
 		if err := r.cleanupCatalogGrants(ctx, ""); err != nil {
@@ -545,6 +545,58 @@ func (r *GlobalDataRegistryReconciler) cleanupSelectionEditor(ctx context.Contex
 		}
 	}
 	return errors.Join(cleanupErrors...)
+}
+
+// cleanupSelectionEditorEverywhere removes selection-editor RBAC from any
+// namespace when the capabilities ConfigMap cannot identify the current
+// Data Registry namespace. Only resources bearing Feast's management labels
+// and a FeatureStore controller reference are considered owned here; this
+// preserves same-named RBAC resources that were created manually.
+func (r *GlobalDataRegistryReconciler) cleanupSelectionEditorEverywhere(ctx context.Context) error {
+	selector := client.MatchingLabels(globalRegistryLabels())
+	var cleanupErrors []error
+	var bindings rbacv1.RoleBindingList
+	if err := r.reader().List(ctx, &bindings, selector); err != nil {
+		cleanupErrors = append(cleanupErrors, fmt.Errorf("list Feast-owned selection editor RoleBindings: %w", err))
+	} else {
+		for i := range bindings.Items {
+			binding := &bindings.Items[i]
+			if binding.Name != globalSelectionAdminBindingName || !isGlobalRegistrySelectionEditorOwned(binding) {
+				continue
+			}
+			if err := client.IgnoreNotFound(r.deleteIfUnchanged(ctx, binding)); err != nil {
+				cleanupErrors = append(cleanupErrors, fmt.Errorf("delete selection editor RoleBinding %s/%s: %w", binding.Namespace, binding.Name, err))
+			}
+		}
+	}
+	var roles rbacv1.RoleList
+	if err := r.reader().List(ctx, &roles, selector); err != nil {
+		cleanupErrors = append(cleanupErrors, fmt.Errorf("list Feast-owned selection editor Roles: %w", err))
+	} else {
+		for i := range roles.Items {
+			role := &roles.Items[i]
+			if role.Name != globalSelectionAdminRoleName || !isGlobalRegistrySelectionEditorOwned(role) {
+				continue
+			}
+			if err := client.IgnoreNotFound(r.deleteIfUnchanged(ctx, role)); err != nil {
+				cleanupErrors = append(cleanupErrors, fmt.Errorf("delete selection editor Role %s/%s: %w", role.Namespace, role.Name, err))
+			}
+		}
+	}
+	return errors.Join(cleanupErrors...)
+}
+
+func isGlobalRegistrySelectionEditorOwned(obj client.Object) bool {
+	if !isGlobalRegistryOwned(obj) {
+		return false
+	}
+	for _, owner := range obj.GetOwnerReferences() {
+		if owner.APIVersion == feastdevv1.GroupVersion.String() && owner.Kind == "FeatureStore" &&
+			owner.Name == services.DataRegistryCRName && owner.UID != "" && owner.Controller != nil && *owner.Controller {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *GlobalDataRegistryReconciler) applyCatalogBinding(ctx context.Context, namespace, name, roleName string, subjects []rbacv1.Subject) error {

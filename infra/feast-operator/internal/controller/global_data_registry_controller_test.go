@@ -39,6 +39,32 @@ const (
 	testDashboardNamespace = "dashboard-system"
 )
 
+type capabilitiesReadErrorReader struct {
+	client.Reader
+	err error
+}
+
+func (r capabilitiesReadErrorReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if key.Namespace == "operator-system" && key.Name == capabilities.ConfigMapName {
+		return r.err
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+type deleteErrorClient struct {
+	client.Client
+	namespace string
+	name      string
+	err       error
+}
+
+func (c deleteErrorClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if obj.GetNamespace() == c.namespace && obj.GetName() == c.name {
+		return c.err
+	}
+	return c.Client.Delete(ctx, obj, opts...)
+}
+
 func newGlobalRegistryTestReconciler(t *testing.T, projectNames ...string) (*GlobalDataRegistryReconciler, client.Client) {
 	t.Helper()
 	t.Setenv("POD_NAMESPACE", "operator-system")
@@ -147,6 +173,17 @@ func expectFeatureStoreControllerReference(t *testing.T, obj metav1.Object) {
 		ref.Controller == nil || !*ref.Controller {
 		t.Fatalf("owner reference = %#v, want controller reference to the Data Registry FeatureStore", ref)
 	}
+}
+
+func testFeatureStoreControllerReference() []metav1.OwnerReference {
+	controller := true
+	return []metav1.OwnerReference{{
+		APIVersion: feastdevv1.GroupVersion.String(),
+		Kind:       "FeatureStore",
+		Name:       services.DataRegistryCRName,
+		UID:        types.UID("previous-store-uid"),
+		Controller: &controller,
+	}}
 }
 
 func subjectNames(subjects []rbacv1.Subject) []string {
@@ -358,6 +395,105 @@ func TestGlobalRegistryAdoptsExistingSelectionEditorRBAC(t *testing.T) {
 	expectFeatureStoreControllerReference(t, updatedBinding)
 	if !reflect.DeepEqual(subjectNames(updatedBinding.Subjects), []string{"admins", "shared"}) {
 		t.Fatalf("existing selection RoleBinding subjects were not reconciled: %#v", updatedBinding.Subjects)
+	}
+}
+
+func TestGlobalRegistryCapabilitiesReadErrorCleansOwnedSelectionEditorAndPreservesManualRBAC(t *testing.T) {
+	r, cl := newGlobalRegistryTestReconciler(t)
+	ctx := context.Background()
+	previousNamespace := "previous-data-registry"
+	manualNamespace := "manual-access"
+
+	ownedRole := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{
+		Name: globalSelectionAdminRoleName, Namespace: previousNamespace,
+		Labels: globalRegistryLabels(), OwnerReferences: testFeatureStoreControllerReference(),
+	}}
+	ownedBinding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{
+		Name: globalSelectionAdminBindingName, Namespace: previousNamespace,
+		Labels: globalRegistryLabels(), OwnerReferences: testFeatureStoreControllerReference(),
+	}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: globalSelectionAdminRoleName},
+		Subjects: []rbacv1.Subject{{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: "manually-added-group"}}}
+	manualRole := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{
+		Name: globalSelectionAdminRoleName, Namespace: manualNamespace,
+		Labels: globalRegistryLabels(),
+	}, Rules: []rbacv1.PolicyRule{{Verbs: []string{"get"}, Resources: []string{"configmaps"}}}}
+	manualBinding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{
+		Name: globalSelectionAdminBindingName, Namespace: manualNamespace, Labels: globalRegistryLabels(),
+	},
+		RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: globalSelectionAdminRoleName},
+		Subjects: []rbacv1.Subject{
+			{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: "manual-admins"},
+			{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "manual-user"},
+		}}
+	manualCatalogRole := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "data-registry-project-discovery", Namespace: manualNamespace}}
+	manualCatalogBinding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: globalViewerBindingName, Namespace: manualNamespace},
+		RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: services.DataRegistryViewerClusterRoleName},
+		Subjects: []rbacv1.Subject{{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: "manual-viewers"}}}
+	for _, obj := range []client.Object{ownedRole, ownedBinding, manualRole, manualBinding, manualCatalogRole, manualCatalogBinding} {
+		if err := cl.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	capabilitiesErr := errors.New("capabilities ConfigMap is unavailable")
+	r.APIReader = capabilitiesReadErrorReader{Reader: cl, err: capabilitiesErr}
+	if err := reconcileGlobalRegistry(t, r); !errors.Is(err, capabilitiesErr) {
+		t.Fatalf("reconcile error = %v, want capabilities read error", err)
+	}
+	key := types.NamespacedName{Namespace: previousNamespace, Name: globalSelectionAdminBindingName}
+	if err := cl.Get(ctx, key, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("managed selection RoleBinding %s remains: %v", key, err)
+	}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: previousNamespace, Name: globalSelectionAdminRoleName}, &rbacv1.Role{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("managed selection Role remains: %v", err)
+	}
+	retainedRole := &rbacv1.Role{}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: manualNamespace, Name: globalSelectionAdminRoleName}, retainedRole); err != nil {
+		t.Fatalf("manually-created same-named Role was deleted: %v", err)
+	}
+	retainedBinding := &rbacv1.RoleBinding{}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: manualNamespace, Name: globalSelectionAdminBindingName}, retainedBinding); err != nil {
+		t.Fatalf("manually-created same-named RoleBinding was deleted: %v", err)
+	}
+	if !reflect.DeepEqual(retainedBinding.Subjects, manualBinding.Subjects) {
+		t.Fatalf("manual RoleBinding subjects changed: got %#v, want %#v", retainedBinding.Subjects, manualBinding.Subjects)
+	}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: manualNamespace, Name: manualCatalogRole.Name}, &rbacv1.Role{}); err != nil {
+		t.Fatalf("manually-created catalog Role was deleted: %v", err)
+	}
+	retainedCatalogBinding := &rbacv1.RoleBinding{}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: manualNamespace, Name: manualCatalogBinding.Name}, retainedCatalogBinding); err != nil {
+		t.Fatalf("manually-created catalog RoleBinding was deleted: %v", err)
+	}
+	if !reflect.DeepEqual(retainedCatalogBinding.Subjects, manualCatalogBinding.Subjects) {
+		t.Fatalf("manual catalog RoleBinding subjects changed: got %#v, want %#v", retainedCatalogBinding.Subjects, manualCatalogBinding.Subjects)
+	}
+}
+
+func TestGlobalRegistryCapabilitiesReadErrorReturnsSelectionEditorCleanupErrors(t *testing.T) {
+	r, cl := newGlobalRegistryTestReconciler(t)
+	ctx := context.Background()
+	previousNamespace := "previous-data-registry"
+	ownedRole := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{
+		Name: globalSelectionAdminRoleName, Namespace: previousNamespace,
+		Labels: globalRegistryLabels(), OwnerReferences: testFeatureStoreControllerReference(),
+	}}
+	ownedBinding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{
+		Name: globalSelectionAdminBindingName, Namespace: previousNamespace,
+		Labels: globalRegistryLabels(), OwnerReferences: testFeatureStoreControllerReference(),
+	}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: globalSelectionAdminRoleName}}
+	for _, obj := range []client.Object{ownedRole, ownedBinding} {
+		if err := cl.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	capabilitiesErr := errors.New("capabilities ConfigMap is unavailable")
+	cleanupErr := errors.New("delete selection editor binding failed")
+	r.APIReader = capabilitiesReadErrorReader{Reader: cl, err: capabilitiesErr}
+	r.Client = deleteErrorClient{Client: cl, namespace: previousNamespace, name: globalSelectionAdminBindingName, err: cleanupErr}
+	if err := reconcileGlobalRegistry(t, r); !errors.Is(err, capabilitiesErr) || !errors.Is(err, cleanupErr) {
+		t.Fatalf("reconcile error = %v, want capabilities and cleanup errors", err)
 	}
 }
 
