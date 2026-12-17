@@ -585,8 +585,7 @@ func (r *GlobalDataRegistryReconciler) deleteIfUnchanged(ctx context.Context, ob
 }
 
 func (r *GlobalDataRegistryReconciler) publishCondition(ctx context.Context, namespace, reason, message string) error {
-	_, err := r.updateGlobalRegistryCondition(ctx, namespace, metav1.ConditionFalse, reason, message)
-	return err
+	return r.updateGlobalRegistryCondition(ctx, namespace, metav1.ConditionFalse, reason, message)
 }
 
 func (r *GlobalDataRegistryReconciler) updateConditionForSelection(
@@ -606,15 +605,13 @@ func (r *GlobalDataRegistryReconciler) updateConditionForSelection(
 			"SelectionChanged", "the global project selection changed during reconciliation; access was cleared before retrying")
 		return errors.Join(fmt.Errorf("selection changed during reconciliation; waiting to reconcile the latest version"), cleanupErr, conditionErr)
 	}
-	_, err := r.updateGlobalRegistryCondition(ctx, namespace, status, reason, message)
-	return err
+	return r.updateGlobalRegistryCondition(ctx, namespace, status, reason, message)
 }
 
 func (r *GlobalDataRegistryReconciler) updateGlobalRegistryCondition(
 	ctx context.Context, namespace string, status metav1.ConditionStatus, reason, message string,
-) (metav1.Condition, error) {
+) error {
 	key := types.NamespacedName{Namespace: namespace, Name: services.DataRegistryCRName}
-	var persisted metav1.Condition
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		store := &feastdevv1.FeatureStore{}
 		if err := r.reader().Get(ctx, key, store); err != nil {
@@ -627,20 +624,18 @@ func (r *GlobalDataRegistryReconciler) updateGlobalRegistryCondition(
 		existing := apimeta.FindStatusCondition(store.Status.Conditions, globalRegistryConditionType)
 		if existing != nil && existing.Status == condition.Status && existing.Reason == condition.Reason &&
 			existing.Message == condition.Message && existing.ObservedGeneration == condition.ObservedGeneration {
-			persisted = *existing
 			return nil
 		}
 		apimeta.SetStatusCondition(&store.Status.Conditions, condition)
 		if err := r.Status().Update(ctx, store); err != nil {
 			return err
 		}
-		persisted = *apimeta.FindStatusCondition(store.Status.Conditions, globalRegistryConditionType)
 		return nil
 	})
 	if err != nil {
-		return metav1.Condition{}, fmt.Errorf("update FeatureStore %s/%s GlobalDataRegistry condition: %w", namespace, services.DataRegistryCRName, err)
+		return fmt.Errorf("update FeatureStore %s/%s GlobalDataRegistry condition: %w", namespace, services.DataRegistryCRName, err)
 	}
-	return persisted, nil
+	return nil
 }
 
 func (r *GlobalDataRegistryReconciler) reader() client.Reader {
