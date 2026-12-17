@@ -123,10 +123,14 @@ func (r *GlobalDataRegistryReconciler) Reconcile(ctx context.Context, _ ctrl.Req
 			r.cleanupSelectionEditorOutsideNamespace(ctx, ""),
 		)
 	}
-	if err := r.cleanupSelectionEditorOutsideNamespace(ctx, caps.DataRegistryNamespace); err != nil {
-		return result, err
+	cleanupErr := r.cleanupSelectionEditorOutsideNamespace(ctx, caps.DataRegistryNamespace)
+	result, reconcileErr := r.reconcileGlobalSelection(ctx, result, caps)
+	if cleanupErr == nil {
+		return result, reconcileErr
 	}
-	return r.reconcileGlobalSelection(ctx, result, caps)
+	conditionErr := r.publishCondition(ctx, caps.DataRegistryNamespace,
+		"GrantCleanupFailed", "stale selection editor RBAC could not be removed from one or more previous namespaces; current Auth-based grants were reconciled when possible")
+	return result, errors.Join(cleanupErr, reconcileErr, conditionErr)
 }
 
 func (r *GlobalDataRegistryReconciler) reconcileGlobalSelection(

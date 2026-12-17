@@ -534,6 +534,71 @@ func TestGlobalRegistryBackendNamespaceChangeCleansStaleSelectionEditorRBAC(t *t
 	}
 }
 
+func TestGlobalRegistryStaleEditorCleanupErrorStillReconcilesCurrentAuth(t *testing.T) {
+	r, cl := newGlobalRegistryTestReconciler(t, "shared-data")
+	ctx := context.Background()
+	setGlobalSelection(t, cl, `{"schemaVersion":1,"projects":[{"namespace":"shared-data"}]}`)
+	if err := reconcileGlobalRegistry(t, r); err != nil {
+		t.Fatal(err)
+	}
+	newNamespace := "new-data-registry"
+	newStore := &feastdevv1.FeatureStore{
+		ObjectMeta: metav1.ObjectMeta{Name: services.DataRegistryCRName, Namespace: newNamespace, UID: types.UID("new-backend-store-uid"),
+			Annotations: map[string]string{services.DataRegistryAnnotation: "true"}},
+	}
+	newSelection := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Name: globalSelectionConfigMapName, Namespace: newNamespace,
+	}, Data: map[string]string{globalSelectionDataKey: `{"schemaVersion":1,"projects":[{"namespace":"shared-data"}]}`}}
+	newBackend := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: newNamespace, Labels: map[string]string{
+		services.DataRegistryPlatformNamespaceLabel: "true",
+	}}, Status: corev1.NamespaceStatus{Phase: corev1.NamespaceActive}}
+	for _, obj := range []client.Object{newBackend, newStore, newSelection} {
+		if err := cl.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	capabilitiesCM := &corev1.ConfigMap{}
+	capabilitiesKey := types.NamespacedName{Namespace: "operator-system", Name: capabilities.ConfigMapName}
+	if err := cl.Get(ctx, capabilitiesKey, capabilitiesCM); err != nil {
+		t.Fatal(err)
+	}
+	capabilitiesCM.Data[capabilities.KeyDataRegistryNamespace] = newNamespace
+	if err := cl.Update(ctx, capabilitiesCM); err != nil {
+		t.Fatal(err)
+	}
+	setTestAuthGroups(t, cl, []string{"new-viewers"}, []string{"new-admins"})
+	cleanupErr := errors.New("delete stale selection editor Role failed")
+	r.Client = deleteErrorClient{Client: cl, namespace: testBackendNamespace, name: globalSelectionAdminRoleName, err: cleanupErr}
+
+	if err := reconcileGlobalRegistry(t, r); !errors.Is(err, cleanupErr) {
+		t.Fatalf("reconcile error = %v, want stale editor cleanup error", err)
+	}
+	viewer := getGlobalBinding(t, cl, "shared-data", globalViewerBindingName)
+	if got, want := subjectNames(viewer.Subjects), []string{"new-admins", "new-viewers"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("viewer groups = %v, want current Auth groups %v", got, want)
+	}
+	admin := getGlobalBinding(t, cl, "shared-data", globalAdminBindingName)
+	if got, want := subjectNames(admin.Subjects), []string{"new-admins"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("admin groups = %v, want current Auth admin groups %v", got, want)
+	}
+	newEditor := getGlobalBinding(t, cl, newNamespace, globalSelectionAdminBindingName)
+	if got, want := subjectNames(newEditor.Subjects), []string{"new-admins"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("active namespace editor groups = %v, want current Auth admin groups %v", got, want)
+	}
+	staleRole := &rbacv1.Role{}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: testBackendNamespace, Name: globalSelectionAdminRoleName}, staleRole); err != nil {
+		t.Fatalf("injected Role deletion failure did not preserve stale Role: %v", err)
+	}
+	newStoreStatus := &feastdevv1.FeatureStore{}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: newNamespace, Name: services.DataRegistryCRName}, newStoreStatus); err != nil {
+		t.Fatal(err)
+	}
+	condition := apimeta.FindStatusCondition(newStoreStatus.Status.Conditions, globalRegistryConditionType)
+	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "GrantCleanupFailed" {
+		t.Fatalf("cleanup failure condition = %#v, want False/GrantCleanupFailed", condition)
+	}
+}
+
 func TestGlobalRegistryCapabilitiesReadErrorCleansOwnedSelectionEditorAndPreservesManualRBAC(t *testing.T) {
 	r, cl := newGlobalRegistryTestReconciler(t)
 	ctx := context.Background()
