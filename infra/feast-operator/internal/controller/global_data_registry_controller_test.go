@@ -398,6 +398,142 @@ func TestGlobalRegistryAdoptsExistingSelectionEditorRBAC(t *testing.T) {
 	}
 }
 
+func TestGlobalRegistrySelectionEditorCleanupPreservesManualRBACInBackendNamespace(t *testing.T) {
+	r, cl := newGlobalRegistryTestReconciler(t)
+	ctx := context.Background()
+	manualSubjects := []rbacv1.Subject{{Kind: rbacv1.UserKind, Name: "manual-user"}}
+	manualRole := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{
+		Name: globalSelectionAdminRoleName, Namespace: testBackendNamespace,
+		Labels: globalRegistryLabels(),
+	}, Rules: []rbacv1.PolicyRule{{Verbs: []string{"update"}, Resources: []string{"configmaps"}}}}
+	manualBinding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{
+		Name: globalSelectionAdminBindingName, Namespace: testBackendNamespace,
+		Labels: globalRegistryLabels(),
+	}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: globalSelectionAdminRoleName},
+		Subjects: manualSubjects}
+	for _, obj := range []client.Object{manualRole, manualBinding} {
+		if err := cl.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	selection := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Name: globalSelectionConfigMapName, Namespace: testBackendNamespace,
+	}}
+	if err := cl.Delete(ctx, selection); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := reconcileGlobalRegistry(t, r); err != nil {
+		t.Fatal(err)
+	}
+	retainedRole := &rbacv1.Role{}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: testBackendNamespace, Name: globalSelectionAdminRoleName}, retainedRole); err != nil {
+		t.Fatalf("manually-created selection Role was deleted: %v", err)
+	}
+	if !reflect.DeepEqual(retainedRole.Rules, manualRole.Rules) {
+		t.Fatalf("manual Role rules changed: got %#v, want %#v", retainedRole.Rules, manualRole.Rules)
+	}
+	retainedBinding := &rbacv1.RoleBinding{}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: testBackendNamespace, Name: globalSelectionAdminBindingName}, retainedBinding); err != nil {
+		t.Fatalf("manually-created selection RoleBinding was deleted: %v", err)
+	}
+	if !reflect.DeepEqual(retainedBinding.Subjects, manualSubjects) {
+		t.Fatalf("manual RoleBinding subjects changed: got %#v, want %#v", retainedBinding.Subjects, manualSubjects)
+	}
+}
+
+func TestGlobalRegistryBackendNamespaceChangeCleansStaleSelectionEditorRBAC(t *testing.T) {
+	r, cl := newGlobalRegistryTestReconciler(t)
+	ctx := context.Background()
+	newNamespace := "new-data-registry"
+	manualNamespace := "manual-editor-access"
+	staleRole := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{
+		Name: globalSelectionAdminRoleName, Namespace: testBackendNamespace,
+		Labels: globalRegistryLabels(), OwnerReferences: testFeatureStoreControllerReference(),
+	}}
+	staleBinding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{
+		Name: globalSelectionAdminBindingName, Namespace: testBackendNamespace,
+		Labels: globalRegistryLabels(), OwnerReferences: testFeatureStoreControllerReference(),
+	}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: globalSelectionAdminRoleName},
+		Subjects: []rbacv1.Subject{{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: "removed-admins"}}}
+	manualSubjects := []rbacv1.Subject{{Kind: rbacv1.UserKind, Name: "manual-user"}}
+	manualRole := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{
+		Name: globalSelectionAdminRoleName, Namespace: manualNamespace, Labels: globalRegistryLabels(),
+	}, Rules: []rbacv1.PolicyRule{{Verbs: []string{"get"}, Resources: []string{"configmaps"}}}}
+	manualBinding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{
+		Name: globalSelectionAdminBindingName, Namespace: manualNamespace, Labels: globalRegistryLabels(),
+	}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: globalSelectionAdminRoleName},
+		Subjects: manualSubjects}
+	for _, obj := range []client.Object{staleRole, staleBinding, manualRole, manualBinding} {
+		if err := cl.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	newStore := &feastdevv1.FeatureStore{
+		ObjectMeta: metav1.ObjectMeta{Name: services.DataRegistryCRName, Namespace: newNamespace, UID: types.UID("new-backend-store-uid"),
+			Annotations: map[string]string{services.DataRegistryAnnotation: "true"}},
+	}
+	newSelection := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Name: globalSelectionConfigMapName, Namespace: newNamespace,
+	}, Data: map[string]string{globalSelectionDataKey: `{"schemaVersion":1,"projects":[]}`}}
+	newBackend := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: newNamespace, Labels: map[string]string{
+		services.DataRegistryPlatformNamespaceLabel: "true",
+	}}, Status: corev1.NamespaceStatus{Phase: corev1.NamespaceActive}}
+	for _, obj := range []client.Object{newBackend, newStore, newSelection} {
+		if err := cl.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	capabilitiesCM := &corev1.ConfigMap{}
+	capabilitiesKey := types.NamespacedName{Namespace: "operator-system", Name: capabilities.ConfigMapName}
+	if err := cl.Get(ctx, capabilitiesKey, capabilitiesCM); err != nil {
+		t.Fatal(err)
+	}
+	capabilitiesCM.Data[capabilities.KeyDataRegistryNamespace] = newNamespace
+	if err := cl.Update(ctx, capabilitiesCM); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := reconcileGlobalRegistry(t, r); err != nil {
+		t.Fatal(err)
+	}
+	for _, obj := range []client.Object{
+		&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: globalSelectionAdminRoleName, Namespace: testBackendNamespace}},
+		&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: globalSelectionAdminBindingName, Namespace: testBackendNamespace}},
+	} {
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(obj), obj); !apierrors.IsNotFound(err) {
+			t.Fatalf("stale selection editor resource %s remains: %v", client.ObjectKeyFromObject(obj), err)
+		}
+	}
+	newRole := &rbacv1.Role{}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: newNamespace, Name: globalSelectionAdminRoleName}, newRole); err != nil {
+		t.Fatalf("active namespace selection Role is missing: %v", err)
+	}
+	newBinding := &rbacv1.RoleBinding{}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: newNamespace, Name: globalSelectionAdminBindingName}, newBinding); err != nil {
+		t.Fatalf("active namespace selection RoleBinding is missing: %v", err)
+	}
+	if !reflect.DeepEqual(subjectNames(newBinding.Subjects), []string{"admins", "shared"}) {
+		t.Fatalf("active namespace editor groups = %v, want current admin groups", subjectNames(newBinding.Subjects))
+	}
+	for _, obj := range []client.Object{
+		&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: globalSelectionAdminRoleName, Namespace: manualNamespace}},
+		&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: globalSelectionAdminBindingName, Namespace: manualNamespace}},
+	} {
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+			t.Fatalf("manually-created selection editor resource was deleted: %v", err)
+		}
+	}
+	retainedManualBinding := &rbacv1.RoleBinding{}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: manualNamespace, Name: globalSelectionAdminBindingName}, retainedManualBinding); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(retainedManualBinding.Subjects, manualSubjects) {
+		t.Fatalf("manual RoleBinding subjects changed: got %#v, want %#v", retainedManualBinding.Subjects, manualSubjects)
+	}
+}
+
 func TestGlobalRegistryCapabilitiesReadErrorCleansOwnedSelectionEditorAndPreservesManualRBAC(t *testing.T) {
 	r, cl := newGlobalRegistryTestReconciler(t)
 	ctx := context.Background()

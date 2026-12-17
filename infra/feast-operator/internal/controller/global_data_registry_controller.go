@@ -109,15 +109,22 @@ func (r *GlobalDataRegistryReconciler) Reconcile(ctx context.Context, _ ctrl.Req
 		return result, errors.Join(fmt.Errorf("read Data Registry capabilities: %w", err), cleanupErr)
 	}
 	if !caps.DataRegistryEnabled {
-		if err := r.cleanupCatalogGrants(ctx, ""); err != nil {
-			return result, err
-		}
-		return result, r.cleanupSelectionEditor(ctx, caps.DataRegistryNamespace)
+		return result, errors.Join(
+			r.cleanupCatalogGrants(ctx, ""),
+			r.cleanupSelectionEditorOutsideNamespace(ctx, ""),
+		)
 	}
 
 	active, err := r.dataRegistryBackendEnabled(ctx, caps)
 	if err != nil || !active {
-		return result, errors.Join(err, r.cleanupCatalogGrants(ctx, ""), r.cleanupSelectionEditor(ctx, caps.DataRegistryNamespace))
+		return result, errors.Join(
+			err,
+			r.cleanupCatalogGrants(ctx, ""),
+			r.cleanupSelectionEditorOutsideNamespace(ctx, ""),
+		)
+	}
+	if err := r.cleanupSelectionEditorOutsideNamespace(ctx, caps.DataRegistryNamespace); err != nil {
+		return result, err
 	}
 	return r.reconcileGlobalSelection(ctx, result, caps)
 }
@@ -538,7 +545,7 @@ func (r *GlobalDataRegistryReconciler) cleanupSelectionEditor(ctx context.Contex
 			}
 			continue
 		}
-		if isGlobalRegistryOwned(obj) {
+		if isGlobalRegistrySelectionEditorOwned(obj) {
 			if err := client.IgnoreNotFound(r.deleteIfUnchanged(ctx, obj)); err != nil {
 				cleanupErrors = append(cleanupErrors, err)
 			}
@@ -547,12 +554,19 @@ func (r *GlobalDataRegistryReconciler) cleanupSelectionEditor(ctx context.Contex
 	return errors.Join(cleanupErrors...)
 }
 
-// cleanupSelectionEditorEverywhere removes selection-editor RBAC from any
-// namespace when the capabilities ConfigMap cannot identify the current
-// Data Registry namespace. Only resources bearing Feast's management labels
-// and a FeatureStore controller reference are considered owned here; this
-// preserves same-named RBAC resources that were created manually.
+// cleanupSelectionEditorEverywhere removes selection-editor RBAC from every
+// namespace. Only resources bearing Feast's management labels and a
+// FeatureStore controller reference are considered owned; this preserves
+// same-named RBAC resources that were created manually.
 func (r *GlobalDataRegistryReconciler) cleanupSelectionEditorEverywhere(ctx context.Context) error {
+	return r.cleanupSelectionEditorOutsideNamespace(ctx, "")
+}
+
+// cleanupSelectionEditorOutsideNamespace removes Feast-owned selection-editor
+// RBAC outside keepNamespace. An empty keepNamespace removes all owned
+// selection-editor RBAC. This clears stale grants after the backend namespace
+// changes while leaving the active namespace's editor resources in place.
+func (r *GlobalDataRegistryReconciler) cleanupSelectionEditorOutsideNamespace(ctx context.Context, keepNamespace string) error {
 	selector := client.MatchingLabels(globalRegistryLabels())
 	var cleanupErrors []error
 	var bindings rbacv1.RoleBindingList
@@ -561,7 +575,7 @@ func (r *GlobalDataRegistryReconciler) cleanupSelectionEditorEverywhere(ctx cont
 	} else {
 		for i := range bindings.Items {
 			binding := &bindings.Items[i]
-			if binding.Name != globalSelectionAdminBindingName || !isGlobalRegistrySelectionEditorOwned(binding) {
+			if binding.Namespace == keepNamespace || binding.Name != globalSelectionAdminBindingName || !isGlobalRegistrySelectionEditorOwned(binding) {
 				continue
 			}
 			if err := client.IgnoreNotFound(r.deleteIfUnchanged(ctx, binding)); err != nil {
@@ -575,7 +589,7 @@ func (r *GlobalDataRegistryReconciler) cleanupSelectionEditorEverywhere(ctx cont
 	} else {
 		for i := range roles.Items {
 			role := &roles.Items[i]
-			if role.Name != globalSelectionAdminRoleName || !isGlobalRegistrySelectionEditorOwned(role) {
+			if role.Namespace == keepNamespace || role.Name != globalSelectionAdminRoleName || !isGlobalRegistrySelectionEditorOwned(role) {
 				continue
 			}
 			if err := client.IgnoreNotFound(r.deleteIfUnchanged(ctx, role)); err != nil {
