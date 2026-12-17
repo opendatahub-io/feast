@@ -24,12 +24,14 @@ The operator bootstraps the selection ConfigMap with an empty schema version 1
 document. The fixture labels both candidate namespaces with the legacy
 opendatahub.io/global-data-registry-project=true label and verifies that the
 labels grant nothing. It then uses an Auth.adminGroups ServiceAccount token to
-write the named selection ConfigMap directly. A disposable ClusterRole in the
-fixture grants the admin group permission to edit only that ConfigMap. Project
-eligibility is checked by looking up its Namespace and requiring it to be
-Active and not terminating. The test covers single-project selection, A-to-B
-movement, clear, invalid multi-project content, and the resulting
-`GlobalDataRegistry` condition.
+write the named selection ConfigMap directly. The operator creates a
+namespaced Role and RoleBinding that grant those groups `get`, `update`, and
+`patch` on that ConfigMap by resource name. The test verifies an admin can
+update the selection, cannot update an unrelated ConfigMap, and a viewer cannot
+read the selection. Project eligibility is checked by looking up its Namespace
+and requiring it to be Active and not terminating. The test covers
+single-project selection, A-to-B movement, clear, invalid multi-project
+content, and the resulting `GlobalDataRegistry` condition.
 
 The selection ConfigMap's `data.selection.json` contains
 `{"schemaVersion":1,"projects":[{"namespace":"project-name"}]}`; an empty

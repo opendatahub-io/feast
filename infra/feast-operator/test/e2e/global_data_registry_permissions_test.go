@@ -104,10 +104,11 @@ func runGlobalRegistryPermissionMatrix(ctx SpecContext) {
 	for _, project := range f.projects {
 		kubectl("label", "namespace", project, globalRegistryLabel+"=true")
 	}
-	DeferCleanup(func() {
-		deleteKubectlResourceWithTimeout(kubectlCRDCleanupTimeout, "crd", globalRegistryAuthCRD, "--ignore-not-found=true", "--wait=true", "--timeout=60s")
-	})
 	if !globalRegistryAuthCRDInstalledBySuite {
+		DeferCleanup(func() {
+			deleteKubectlResourceWithTimeout(kubectlCRDCleanupTimeout, "crd", globalRegistryAuthCRD,
+				"--ignore-not-found=true", "--wait=true", "--timeout=60s")
+		})
 		applyKubectlFile("test/e2e/testdata/global_registry_auth_crd.yaml")
 		kubectl("wait", "--for=condition=Established", "--timeout=25s", "crd/"+globalRegistryAuthCRD)
 	}
@@ -132,6 +133,7 @@ func runGlobalRegistryPermissionMatrix(ctx SpecContext) {
 	})
 
 	By("ignoring project labels until an authorized ConfigMap selection is written")
+	f.expectStatus("", http.MethodGet, f.collectionPath(f.projects[0]), nil, http.StatusUnauthorized)
 	for _, project := range f.projects {
 		expectEventuallyNoGlobalRegistryResources(project)
 		f.expectRead(f.viewer, project, http.StatusForbidden)
@@ -272,6 +274,17 @@ func (f *globalRegistryFixture) checkSelectionEditorBoundary() {
 	Expect(err).NotTo(HaveOccurred())
 	_, err = f.viewer.client.CoreV1().ConfigMaps(globalRegistryBackend).Get(f.ctx, globalSelectionConfigMap, metav1.GetOptions{})
 	Expect(apierrors.IsForbidden(err)).To(BeTrue(), "ordinary users must not read or edit the selection through the admin Role")
+
+	unrelated := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "global-registry-admin-boundary"}, Data: map[string]string{"value": "before"}}
+	unrelated, err = f.client.CoreV1().ConfigMaps(globalRegistryBackend).Create(f.ctx, unrelated, metav1.CreateOptions{})
+	Expect(err).NotTo(HaveOccurred())
+	DeferCleanup(func() {
+		err := f.client.CoreV1().ConfigMaps(globalRegistryBackend).Delete(context.Background(), unrelated.Name, metav1.DeleteOptions{})
+		Expect(err == nil || apierrors.IsNotFound(err)).To(BeTrue(), "unrelated ConfigMap cleanup failed: %v", err)
+	})
+	unrelated.Data["value"] = "admin-write-must-be-denied"
+	_, err = f.admin.client.CoreV1().ConfigMaps(globalRegistryBackend).Update(f.ctx, unrelated, metav1.UpdateOptions{})
+	Expect(apierrors.IsForbidden(err)).To(BeTrue(), "Auth.adminGroups must not be able to update an unrelated ConfigMap")
 }
 
 func (f *globalRegistryFixture) installBackend() {

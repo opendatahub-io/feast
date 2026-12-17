@@ -30,6 +30,8 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -38,6 +40,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -71,7 +74,10 @@ var globalAuthGVK = schema.GroupVersionKind{
 // consulted when deciding which project receives access.
 type GlobalDataRegistryReconciler struct {
 	client.Client
-	APIReader client.Reader
+	APIReader          client.Reader
+	Scheme             *runtime.Scheme
+	CapabilitiesReader client.Reader
+	SelectionReader    client.Reader
 }
 
 // +kubebuilder:rbac:groups=services.platform.opendatahub.io,resources=auths,verbs=get;list;watch
@@ -444,6 +450,14 @@ func isGlobalRegistryOwned(obj client.Object) bool {
 }
 
 func (r *GlobalDataRegistryReconciler) reconcileSelectionEditor(ctx context.Context, namespace string, admins []string) error {
+	store := &feastdevv1.FeatureStore{}
+	storeKey := types.NamespacedName{Namespace: namespace, Name: services.DataRegistryCRName}
+	if err := r.reader().Get(ctx, storeKey, store); err != nil {
+		return fmt.Errorf("read Data Registry FeatureStore for selection editor ownership: %w", err)
+	}
+	if r.Scheme == nil {
+		return fmt.Errorf("reconcile selection editor RBAC: controller scheme is unavailable")
+	}
 	rules := []rbacv1.PolicyRule{{
 		APIGroups: []string{""}, Resources: []string{"configmaps"},
 		ResourceNames: []string{globalSelectionConfigMapName}, Verbs: []string{"get", "update", "patch"},
@@ -452,12 +466,20 @@ func (r *GlobalDataRegistryReconciler) reconcileSelectionEditor(ctx context.Cont
 	var role rbacv1.Role
 	err := r.reader().Get(ctx, roleKey, &role)
 	if apierrors.IsNotFound(err) {
-		err = r.Create(ctx, &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: roleKey.Name, Namespace: namespace, Labels: globalRegistryLabels()}, Rules: rules})
+		desired := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: roleKey.Name, Namespace: namespace, Labels: globalRegistryLabels()}, Rules: rules}
+		if err := controllerutil.SetControllerReference(store, desired, r.Scheme); err != nil {
+			return fmt.Errorf("set selection Role owner reference: %w", err)
+		}
+		err = r.Create(ctx, desired)
 	} else if err == nil {
 		if !isGlobalRegistryOwned(&role) {
 			return fmt.Errorf("selection Role %s exists without Feast ownership", roleKey)
 		}
-		if !reflect.DeepEqual(role.Rules, rules) {
+		oldOwnerReferences := append([]metav1.OwnerReference(nil), role.OwnerReferences...)
+		if err := controllerutil.SetControllerReference(store, &role, r.Scheme); err != nil {
+			return fmt.Errorf("set selection Role owner reference: %w", err)
+		}
+		if !reflect.DeepEqual(role.Rules, rules) || !reflect.DeepEqual(role.OwnerReferences, oldOwnerReferences) {
 			role.Rules = rules
 			err = r.Update(ctx, &role)
 		}
@@ -471,15 +493,26 @@ func (r *GlobalDataRegistryReconciler) reconcileSelectionEditor(ctx context.Cont
 	roleRef := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: globalSelectionAdminRoleName}
 	subjects := groupSubjects(admins)
 	if apierrors.IsNotFound(err) {
-		err = r.Create(ctx, &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: bindingKey.Name, Namespace: namespace, Labels: globalRegistryLabels()}, RoleRef: roleRef, Subjects: subjects})
+		desired := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: bindingKey.Name, Namespace: namespace, Labels: globalRegistryLabels()}, RoleRef: roleRef, Subjects: subjects}
+		if err := controllerutil.SetControllerReference(store, desired, r.Scheme); err != nil {
+			return fmt.Errorf("set selection RoleBinding owner reference: %w", err)
+		}
+		err = r.Create(ctx, desired)
 	} else if err == nil {
 		if !isGlobalRegistryOwned(&binding) {
 			return fmt.Errorf("selection RoleBinding %s exists without Feast ownership", bindingKey)
 		}
 		if binding.RoleRef != roleRef {
-			return r.deleteIfUnchanged(ctx, &binding)
+			if err := r.deleteIfUnchanged(ctx, &binding); err != nil {
+				return fmt.Errorf("delete selection RoleBinding with immutable RoleRef: %w", err)
+			}
+			return fmt.Errorf("selection RoleBinding %s had an immutable RoleRef mismatch and was deleted; retry reconciliation to recreate it", bindingKey)
 		}
-		if !reflect.DeepEqual(binding.Subjects, subjects) {
+		oldOwnerReferences := append([]metav1.OwnerReference(nil), binding.OwnerReferences...)
+		if err := controllerutil.SetControllerReference(store, &binding, r.Scheme); err != nil {
+			return fmt.Errorf("set selection RoleBinding owner reference: %w", err)
+		}
+		if !reflect.DeepEqual(binding.Subjects, subjects) || !reflect.DeepEqual(binding.OwnerReferences, oldOwnerReferences) {
 			binding.Subjects = subjects
 			err = r.Update(ctx, &binding)
 		}
@@ -529,7 +562,10 @@ func (r *GlobalDataRegistryReconciler) applyCatalogBinding(ctx context.Context, 
 		return fmt.Errorf("RoleBinding %s exists without Feast ownership", key)
 	}
 	if binding.RoleRef != roleRef {
-		return r.deleteIfUnchanged(ctx, &binding)
+		if err := r.deleteIfUnchanged(ctx, &binding); err != nil {
+			return fmt.Errorf("delete RoleBinding %s with immutable RoleRef: %w", key, err)
+		}
+		return fmt.Errorf("RoleBinding %s had an immutable RoleRef mismatch and was deleted; retry reconciliation to recreate it", key)
 	}
 	if reflect.DeepEqual(binding.Subjects, subjects) {
 		return nil
@@ -650,12 +686,20 @@ func (r *GlobalDataRegistryReconciler) mapSelectedNamespace(ctx context.Context,
 	if !ok {
 		return nil
 	}
-	caps, err := capabilities.Load(ctx, r.reader())
+	capsReader := r.CapabilitiesReader
+	if capsReader == nil {
+		capsReader = r.reader()
+	}
+	caps, err := capabilities.Load(ctx, capsReader)
 	if err != nil {
 		return nil
 	}
+	selectionReader := r.SelectionReader
+	if selectionReader == nil {
+		selectionReader = r.reader()
+	}
 	selection := &corev1.ConfigMap{}
-	if err := r.reader().Get(ctx, types.NamespacedName{Namespace: caps.DataRegistryNamespace, Name: globalSelectionConfigMapName}, selection); err != nil {
+	if err := selectionReader.Get(ctx, types.NamespacedName{Namespace: caps.DataRegistryNamespace, Name: globalSelectionConfigMapName}, selection); err != nil {
 		return nil
 	}
 	doc, err := parseGlobalRegistrySelection(selection.Data[globalSelectionDataKey])
@@ -663,6 +707,24 @@ func (r *GlobalDataRegistryReconciler) mapSelectedNamespace(ctx context.Context,
 		return nil
 	}
 	return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: "global"}}}
+}
+
+func globalRegistryNamespacePredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool { return true },
+		DeleteFunc: func(event.DeleteEvent) bool { return true },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldNamespace, oldOK := e.ObjectOld.(*corev1.Namespace)
+			newNamespace, newOK := e.ObjectNew.(*corev1.Namespace)
+			if !oldOK || !newOK {
+				return false
+			}
+			oldTerminating := oldNamespace.DeletionTimestamp != nil
+			newTerminating := newNamespace.DeletionTimestamp != nil
+			return oldNamespace.Status.Phase != newNamespace.Status.Phase || oldTerminating != newTerminating
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
 }
 
 func (r *GlobalDataRegistryReconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -673,7 +735,7 @@ func (r *GlobalDataRegistryReconciler) SetupWithManager(mgr ctrl.Manager) error 
 	bldr := ctrl.NewControllerManagedBy(mgr).
 		Named("global-data-registry").
 		For(&feastdevv1.FeatureStore{}, builder.WithPredicates(globalRegistryFeatureStorePredicate())).
-		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapSelectedNamespace)).
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapSelectedNamespace), builder.WithPredicates(globalRegistryNamespacePredicate())).
 		Watches(&rbacv1.Role{}, enqueueGlobal, builder.WithPredicates(owned)).
 		Watches(&rbacv1.RoleBinding{}, enqueueGlobal, builder.WithPredicates(owned))
 
@@ -686,23 +748,21 @@ func (r *GlobalDataRegistryReconciler) SetupWithManager(mgr ctrl.Manager) error 
 		if err := mgr.Add(capsCache); err != nil {
 			return err
 		}
+		r.CapabilitiesReader = capsCache
 		bldr = bldr.WatchesRawSource(source.Kind[client.Object](capsCache, &corev1.ConfigMap{}, enqueueGlobal, capabilitiesConfigMapPredicate(capsNS)))
 	}
 
-	backendNamespace := capabilities.DefaultDataRegistryNamespace
-	if caps, err := capabilities.Load(context.Background(), mgr.GetAPIReader()); err == nil && caps.DataRegistryNamespace != "" {
-		backendNamespace = caps.DataRegistryNamespace
-	}
-	selectionCache, err := newGlobalRegistryConfigCache(mgr, backendNamespace)
+	selectionCache, err := newGlobalRegistryConfigCache(mgr)
 	if err != nil {
 		return fmt.Errorf("create global registry ConfigMap cache: %w", err)
 	}
 	if err := mgr.Add(selectionCache); err != nil {
 		return err
 	}
+	r.SelectionReader = selectionCache
 	bldr = bldr.WatchesRawSource(source.Kind[client.Object](
 		selectionCache, &corev1.ConfigMap{}, enqueueGlobal,
-		globalRegistryConfigMapPredicate(backendNamespace),
+		globalRegistryConfigMapPredicate(),
 	))
 
 	if _, err := mgr.GetRESTMapper().RESTMapping(globalAuthGVK.GroupKind(), globalAuthGVK.Version); err == nil {
@@ -715,18 +775,27 @@ func (r *GlobalDataRegistryReconciler) SetupWithManager(mgr ctrl.Manager) error 
 	return bldr.Complete(r)
 }
 
-func newGlobalRegistryConfigCache(mgr ctrl.Manager, namespace string) (cache.Cache, error) {
-	opts := cache.Options{
-		DefaultNamespaces: map[string]cache.Config{namespace: {}},
-		Scheme:            mgr.GetScheme(), Mapper: mgr.GetRESTMapper(), HTTPClient: mgr.GetHTTPClient(),
-	}
+func newGlobalRegistryConfigCache(mgr ctrl.Manager) (cache.Cache, error) {
+	opts := globalRegistryConfigCacheOptions()
+	opts.Scheme = mgr.GetScheme()
+	opts.Mapper = mgr.GetRESTMapper()
+	opts.HTTPClient = mgr.GetHTTPClient()
 	return cache.New(mgr.GetConfig(), opts)
 }
 
-func globalRegistryConfigMapPredicate(namespace string) predicate.Predicate {
+func globalRegistryConfigCacheOptions() cache.Options {
+	return cache.Options{
+		// The selection namespace comes from platform capabilities and can change
+		// at runtime. Cache only the named ConfigMap across namespaces so the
+		// Namespace event mapper can read it without API calls or caching every CM.
+		DefaultFieldSelector: fields.OneTermEqualSelector(metav1.ObjectNameField, globalSelectionConfigMapName),
+	}
+}
+
+func globalRegistryConfigMapPredicate() predicate.Predicate {
 	return predicate.NewPredicateFuncs(func(obj client.Object) bool {
 		cm, ok := obj.(*corev1.ConfigMap)
-		return ok && cm.Namespace == namespace && cm.Name == globalSelectionConfigMapName
+		return ok && cm.Name == globalSelectionConfigMapName
 	})
 }
 
