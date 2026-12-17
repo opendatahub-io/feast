@@ -12,8 +12,6 @@ package controller
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,9 +51,7 @@ const (
 	globalRegistryManagedValue       = "true"
 
 	globalSelectionConfigMapName = "data-registry-global-project-selection"
-	globalStatusConfigMapName    = "data-registry-global-project-status"
 	globalSelectionDataKey       = "selection.json"
-	globalStatusDataKey          = "status.json"
 
 	globalSelectionAdminRoleName    = "data-registry-global-selection-admin"
 	globalSelectionAdminBindingName = "data-registry-global-selection-admin"
@@ -87,37 +83,6 @@ type globalRegistrySelection struct {
 
 type globalRegistryProject struct {
 	Namespace string `json:"namespace"`
-}
-
-type globalRegistryObservedProject struct {
-	Namespace    string `json:"namespace"`
-	NamespaceUID string `json:"namespaceUID"`
-}
-
-type globalRegistryApproval struct {
-	Namespace                string `json:"namespace"`
-	NamespaceUID             string `json:"namespaceUID"`
-	SelectionUID             string `json:"selectionUID"`
-	SelectionResourceVersion string `json:"selectionResourceVersion"`
-}
-
-// globalRegistryStatus is an internal freshness acknowledgment. It deliberately
-// has no error reason; the FeatureStore condition is the diagnostic surface.
-type globalRegistryStatus struct {
-	SchemaVersion            int                             `json:"schemaVersion"`
-	ObservedSelectionUID     string                          `json:"observedSelectionUID"`
-	ObservedSelectionVersion string                          `json:"observedSelectionResourceVersion"`
-	State                    string                          `json:"state"`
-	Projects                 []globalRegistryObservedProject `json:"projects"`
-	ConditionFingerprint     string                          `json:"conditionFingerprint,omitempty"`
-	LastApproved             *globalRegistryApproval         `json:"lastApproved,omitempty"`
-	ReapprovalRequired       *globalRegistryApproval         `json:"reapprovalRequired,omitempty"`
-}
-
-type globalRegistryStatusSnapshot struct {
-	configMap *corev1.ConfigMap
-	status    globalRegistryStatus
-	valid     bool
 }
 
 type globalRegistryConditionError struct {
@@ -166,22 +131,14 @@ func (r *GlobalDataRegistryReconciler) reconcileGlobalSelection(
 		return result, errors.Join(fmt.Errorf("read global project selection: %w", err), cleanupErr)
 	}
 
-	ackSnapshot, snapshotErr := r.readStatusSnapshot(ctx, caps.DataRegistryNamespace)
-	if snapshotErr != nil {
-		cleanupErr := r.cleanupCatalogGrants(ctx, "")
-		conditionErr := r.publishCondition(ctx, caps.DataRegistryNamespace,
-			"StatusUnavailable", "cannot read the global project status acknowledgment")
-		return result, errors.Join(snapshotErr, cleanupErr, conditionErr)
-	}
-
 	allowedGroups, adminGroups, authErr := r.authGroups(ctx)
 	if authErr != nil {
-		return result, r.failClosedSelection(ctx, caps.DataRegistryNamespace, selectionCM, ackSnapshot,
+		return result, r.failClosedSelection(ctx, caps.DataRegistryNamespace, selectionCM,
 			"AuthUnavailable", "platform Auth groups are missing or invalid; global project access is withheld", true)
 	}
 
 	if err := r.reconcileSelectionEditor(ctx, caps.DataRegistryNamespace, adminGroups); err != nil {
-		return result, errors.Join(err, r.failClosedSelection(ctx, caps.DataRegistryNamespace, selectionCM, ackSnapshot,
+		return result, errors.Join(err, r.failClosedSelection(ctx, caps.DataRegistryNamespace, selectionCM,
 			"GrantReconciliationFailed", "could not reconcile the selection ConfigMap administrator permission", true))
 	}
 
@@ -194,7 +151,7 @@ func (r *GlobalDataRegistryReconciler) reconcileGlobalSelection(
 		if typed, ok := selectionErr.(*globalRegistryConditionError); ok {
 			reason = typed.reason
 		}
-		return result, r.failClosedSelection(ctx, caps.DataRegistryNamespace, selectionCM, ackSnapshot,
+		return result, r.failClosedSelection(ctx, caps.DataRegistryNamespace, selectionCM,
 			reason, selectionErr.Error(), false)
 	}
 
@@ -204,18 +161,11 @@ func (r *GlobalDataRegistryReconciler) reconcileGlobalSelection(
 				"GrantCleanupFailed", "one or more Feast-owned global grants could not be removed")
 			return result, errors.Join(err, conditionErr)
 		}
-		next := statusFromSnapshot(ackSnapshot)
-		next.SchemaVersion = 1
-		next.State = "unset"
-		next.ObservedSelectionUID = string(selectionCM.UID)
-		next.ObservedSelectionVersion = selectionCM.ResourceVersion
-		next.Projects = []globalRegistryObservedProject{}
-		next.ReapprovalRequired = nil
-		return result, r.acknowledge(ctx, caps.DataRegistryNamespace, selectionCM, ackSnapshot, next,
+		return result, r.updateConditionForSelection(ctx, caps.DataRegistryNamespace, selectionCM,
 			metav1.ConditionTrue, "Unset", "no global Data Registry project is selected")
 	}
 
-	return result, r.reconcileSelectedProject(ctx, caps, selectionCM, ackSnapshot, selection, allowedGroups, adminGroups)
+	return result, r.reconcileSelectedProject(ctx, caps, selectionCM, selection, allowedGroups, adminGroups)
 
 }
 
@@ -223,70 +173,13 @@ func (r *GlobalDataRegistryReconciler) reconcileSelectedProject(
 	ctx context.Context,
 	caps capabilities.Config,
 	selectionCM *corev1.ConfigMap,
-	ackSnapshot globalRegistryStatusSnapshot,
 	selection *globalRegistrySelection,
 	allowedGroups, adminGroups []string,
 ) error {
 	targetName := selection.Projects[0].Namespace
-	target, validationErr := r.validateSelectedProject(ctx, targetName)
-	if validationErr != nil {
-		return r.failClosedSelection(ctx, caps.DataRegistryNamespace, selectionCM, ackSnapshot,
+	if validationErr := r.validateSelectedProject(ctx, targetName); validationErr != nil {
+		return r.failClosedSelection(ctx, caps.DataRegistryNamespace, selectionCM,
 			validationErr.reason, validationErr.message, false)
-	}
-
-	next := statusFromSnapshot(ackSnapshot)
-	next.SchemaVersion = 1
-	if !ackSnapshot.valid {
-		next.ReapprovalRequired = approvalFor(selectionCM, targetName, string(target.UID))
-	}
-	reapproved := false
-	if block := next.ReapprovalRequired; block != nil {
-		switch {
-		case block.Namespace != targetName:
-			// A later explicit switch to another project is a new selection.
-			next.ReapprovalRequired = nil
-		case block.NamespaceUID != string(target.UID):
-			// Keep the block tied to the latest Namespace identity and selection.
-			next.ReapprovalRequired = approvalFor(selectionCM, targetName, string(target.UID))
-		case block.SelectionUID == string(selectionCM.UID) && block.SelectionResourceVersion == selectionCM.ResourceVersion:
-			// The selection has not changed since Feast recorded the block.
-		case block.SelectionUID == string(selectionCM.UID):
-			// A newer resourceVersion on this ConfigMap is an explicit reapproval.
-			next.ReapprovalRequired = nil
-			reapproved = true
-		default:
-			// Replacing the ConfigMap object does not count as an update.
-			next.ReapprovalRequired = approvalFor(selectionCM, targetName, string(target.UID))
-		}
-	}
-	newUIDBlock := false
-	if next.ReapprovalRequired == nil && !reapproved && next.LastApproved != nil &&
-		next.LastApproved.Namespace == targetName && next.LastApproved.NamespaceUID != string(target.UID) {
-		next.ReapprovalRequired = approvalFor(selectionCM, targetName, string(target.UID))
-		newUIDBlock = true
-	}
-	if block := next.ReapprovalRequired; block != nil {
-		cleanupErr := r.cleanupCatalogGrants(ctx, "")
-		reason, message := "ReapprovalRequired",
-			fmt.Sprintf("selection of project %q must be updated after Feast observed its current Namespace identity", targetName)
-		if newUIDBlock {
-			reason = "UIDChanged"
-			message = fmt.Sprintf("project %q was recreated; update the selection after Feast observed its new Namespace identity", targetName)
-		}
-		if !ackSnapshot.valid {
-			reason, message = "StatusHistoryLost",
-				fmt.Sprintf("the status acknowledgment was missing or unreadable; update the selection for project %q to reapprove it", targetName)
-		}
-		if cleanupErr != nil {
-			reason, message = "GrantCleanupFailed", "reapproval is required and one or more Feast-owned global grants could not be removed"
-		}
-		next.State = "error"
-		next.ObservedSelectionUID = string(selectionCM.UID)
-		next.ObservedSelectionVersion = selectionCM.ResourceVersion
-		next.Projects = []globalRegistryObservedProject{}
-		conditionErr := r.acknowledge(ctx, caps.DataRegistryNamespace, selectionCM, ackSnapshot, next,
-			metav1.ConditionFalse, reason, message)
-		return errors.Join(cleanupErr, conditionErr)
 	}
 
 	readSubjects := groupSubjects(append(append([]string{}, allowedGroups...), adminGroups...))
@@ -312,38 +205,31 @@ func (r *GlobalDataRegistryReconciler) reconcileSelectedProject(
 		}
 	}
 
-	next.State = "ready"
-	next.ObservedSelectionUID = string(selectionCM.UID)
-	next.ObservedSelectionVersion = selectionCM.ResourceVersion
-	next.Projects = []globalRegistryObservedProject{{Namespace: targetName, NamespaceUID: string(target.UID)}}
-	next.ReapprovalRequired = nil
-	next.LastApproved = approvalFor(selectionCM, targetName, string(target.UID))
-	return r.acknowledge(ctx, caps.DataRegistryNamespace, selectionCM, ackSnapshot, next,
+	return r.updateConditionForSelection(ctx, caps.DataRegistryNamespace, selectionCM,
 		metav1.ConditionTrue, "Ready", fmt.Sprintf("global Data Registry project %q is ready", targetName))
 }
 
 func (r *GlobalDataRegistryReconciler) validateSelectedProject(
 	ctx context.Context, targetName string,
-) (*corev1.Namespace, *globalRegistryConditionError) {
+) *globalRegistryConditionError {
 	target := &corev1.Namespace{}
 	if err := r.reader().Get(ctx, types.NamespacedName{Name: targetName}, target); err != nil {
 		reason, message := "IneligibleProject", fmt.Sprintf("selected project %q is unavailable", targetName)
 		if !apierrors.IsNotFound(err) {
 			reason, message = "ProjectValidationUnavailable", fmt.Sprintf("could not read selected project %q", targetName)
 		}
-		return nil, &globalRegistryConditionError{reason: reason, message: message}
+		return &globalRegistryConditionError{reason: reason, message: message}
 	}
 	if target.Status.Phase != corev1.NamespaceActive || target.DeletionTimestamp != nil {
-		return nil, &globalRegistryConditionError{reason: "IneligibleProject", message: fmt.Sprintf("selected project %q is not Active", targetName)}
+		return &globalRegistryConditionError{reason: "IneligibleProject", message: fmt.Sprintf("selected project %q is not Active", targetName)}
 	}
-	return target, nil
+	return nil
 }
 
 func (r *GlobalDataRegistryReconciler) failClosedSelection(
 	ctx context.Context,
 	namespace string,
 	selection *corev1.ConfigMap,
-	snapshot globalRegistryStatusSnapshot,
 	reason, message string,
 	removeSelectionEditor bool,
 ) error {
@@ -355,8 +241,7 @@ func (r *GlobalDataRegistryReconciler) failClosedSelection(
 		reason = "GrantCleanupFailed"
 		message = "global access is withheld but one or more Feast-owned grants could not be removed"
 	}
-	conditionErr := r.acknowledge(ctx, namespace, selection, snapshot, errorStatusForSelection(snapshot),
-		metav1.ConditionFalse, reason, message)
+	conditionErr := r.updateConditionForSelection(ctx, namespace, selection, metav1.ConditionFalse, reason, message)
 	return errors.Join(cleanupErr, conditionErr)
 }
 
@@ -699,66 +584,29 @@ func (r *GlobalDataRegistryReconciler) deleteIfUnchanged(ctx context.Context, ob
 	return r.Delete(ctx, obj, client.Preconditions{UID: &uid, ResourceVersion: &resourceVersion})
 }
 
-func statusFromSnapshot(snapshot globalRegistryStatusSnapshot) globalRegistryStatus {
-	if snapshot.valid {
-		return snapshot.status
-	}
-	return globalRegistryStatus{SchemaVersion: 1, Projects: []globalRegistryObservedProject{}}
-}
-
-func errorStatusForSelection(snapshot globalRegistryStatusSnapshot) globalRegistryStatus {
-	next := statusFromSnapshot(snapshot)
-	next.SchemaVersion = 1
-	next.State = "error"
-	next.Projects = []globalRegistryObservedProject{}
-	return next
-}
-
-func approvalFor(selection *corev1.ConfigMap, namespace, namespaceUID string) *globalRegistryApproval {
-	return &globalRegistryApproval{
-		Namespace: namespace, NamespaceUID: namespaceUID,
-		SelectionUID: string(selection.UID), SelectionResourceVersion: selection.ResourceVersion,
-	}
-}
-
-func (r *GlobalDataRegistryReconciler) readStatusSnapshot(ctx context.Context, namespace string) (globalRegistryStatusSnapshot, error) {
-	cm := &corev1.ConfigMap{}
-	err := r.reader().Get(ctx, types.NamespacedName{Namespace: namespace, Name: globalStatusConfigMapName}, cm)
-	if apierrors.IsNotFound(err) {
-		return globalRegistryStatusSnapshot{}, nil
-	}
-	if err != nil {
-		return globalRegistryStatusSnapshot{}, fmt.Errorf("read global project status acknowledgment: %w", err)
-	}
-	if !isGlobalRegistryOwned(cm) {
-		return globalRegistryStatusSnapshot{}, fmt.Errorf("status ConfigMap %s/%s exists without Feast ownership", namespace, globalStatusConfigMapName)
-	}
-	var status globalRegistryStatus
-	decoder := json.NewDecoder(strings.NewReader(cm.Data[globalStatusDataKey]))
-	decoder.DisallowUnknownFields()
-	decodeErr := decoder.Decode(&status)
-	var trailing any
-	if decodeErr == nil && decoder.Decode(&trailing) != io.EOF {
-		decodeErr = fmt.Errorf("trailing JSON data")
-	}
-	if decodeErr != nil || status.SchemaVersion != 1 ||
-		(status.State != "ready" && status.State != "unset" && status.State != "error") {
-		return globalRegistryStatusSnapshot{configMap: cm}, nil
-	}
-	return globalRegistryStatusSnapshot{configMap: cm, status: status, valid: true}, nil
-}
-
-func conditionFingerprint(condition metav1.Condition) string {
-	input, _ := json.Marshal([]string{
-		condition.Type, string(condition.Status), condition.Reason,
-		condition.Message, fmt.Sprintf("%d", condition.ObservedGeneration),
-	})
-	sum := sha256.Sum256(input)
-	return hex.EncodeToString(sum[:])
-}
-
 func (r *GlobalDataRegistryReconciler) publishCondition(ctx context.Context, namespace, reason, message string) error {
 	_, err := r.updateGlobalRegistryCondition(ctx, namespace, metav1.ConditionFalse, reason, message)
+	return err
+}
+
+func (r *GlobalDataRegistryReconciler) updateConditionForSelection(
+	ctx context.Context,
+	namespace string,
+	selection *corev1.ConfigMap,
+	status metav1.ConditionStatus,
+	reason, message string,
+) error {
+	current := &corev1.ConfigMap{}
+	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(selection), current); err != nil {
+		return fmt.Errorf("re-read selection before updating condition: %w", err)
+	}
+	if current.UID != selection.UID || current.ResourceVersion != selection.ResourceVersion {
+		cleanupErr := r.cleanupCatalogGrants(ctx, "")
+		conditionErr := r.publishCondition(ctx, namespace,
+			"SelectionChanged", "the global project selection changed during reconciliation; access was cleared before retrying")
+		return errors.Join(fmt.Errorf("selection changed during reconciliation; waiting to reconcile the latest version"), cleanupErr, conditionErr)
+	}
+	_, err := r.updateGlobalRegistryCondition(ctx, namespace, status, reason, message)
 	return err
 }
 
@@ -793,64 +641,6 @@ func (r *GlobalDataRegistryReconciler) updateGlobalRegistryCondition(
 		return metav1.Condition{}, fmt.Errorf("update FeatureStore %s/%s GlobalDataRegistry condition: %w", namespace, services.DataRegistryCRName, err)
 	}
 	return persisted, nil
-}
-
-func (r *GlobalDataRegistryReconciler) acknowledge(
-	ctx context.Context, namespace string, selection *corev1.ConfigMap, snapshot globalRegistryStatusSnapshot,
-	status globalRegistryStatus, conditionStatus metav1.ConditionStatus, reason, message string,
-) error {
-	condition, err := r.updateGlobalRegistryCondition(ctx, namespace, conditionStatus, reason, message)
-	if err != nil {
-		return err
-	}
-	status.SchemaVersion = 1
-	status.ObservedSelectionUID = string(selection.UID)
-	status.ObservedSelectionVersion = selection.ResourceVersion
-	status.ConditionFingerprint = conditionFingerprint(condition)
-
-	current := &corev1.ConfigMap{}
-	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(selection), current); err != nil {
-		return fmt.Errorf("re-read selection before acknowledgment: %w", err)
-	}
-	if current.UID != selection.UID || current.ResourceVersion != selection.ResourceVersion {
-		cleanupErr := r.cleanupCatalogGrants(ctx, "")
-		conditionErr := r.publishCondition(ctx, namespace,
-			"SelectionChanged", "the global project selection changed during reconciliation; access was cleared before retrying")
-		return errors.Join(fmt.Errorf("selection changed during reconciliation; waiting to acknowledge the latest version"), cleanupErr, conditionErr)
-	}
-	encoded, err := json.Marshal(status)
-	if err != nil {
-		return fmt.Errorf("encode global project status: %w", err)
-	}
-	statusKey := types.NamespacedName{Namespace: namespace, Name: globalStatusConfigMapName}
-	if snapshot.configMap == nil {
-		cm := &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{Name: statusKey.Name, Namespace: statusKey.Namespace, Labels: globalRegistryLabels()},
-			Data:       map[string]string{globalStatusDataKey: string(encoded)},
-		}
-		if err := r.Create(ctx, cm); err != nil {
-			return fmt.Errorf("create global project status acknowledgment: %w", err)
-		}
-		return nil
-	}
-	latest := &corev1.ConfigMap{}
-	if err := r.reader().Get(ctx, statusKey, latest); err != nil {
-		return fmt.Errorf("re-read status acknowledgment before update: %w", err)
-	}
-	if latest.UID != snapshot.configMap.UID || latest.ResourceVersion != snapshot.configMap.ResourceVersion {
-		return fmt.Errorf("status acknowledgment changed during reconciliation; retrying")
-	}
-	if !isGlobalRegistryOwned(latest) {
-		return fmt.Errorf("status ConfigMap %s/%s lost Feast ownership", namespace, globalStatusConfigMapName)
-	}
-	if latest.Data[globalStatusDataKey] == string(encoded) {
-		return nil
-	}
-	latest.Data = map[string]string{globalStatusDataKey: string(encoded)}
-	if err := r.Update(ctx, latest); err != nil {
-		return fmt.Errorf("update global project status acknowledgment: %w", err)
-	}
-	return nil
 }
 
 func (r *GlobalDataRegistryReconciler) reader() client.Reader {
@@ -941,8 +731,7 @@ func newGlobalRegistryConfigCache(mgr ctrl.Manager, namespace string) (cache.Cac
 func globalRegistryConfigMapPredicate(namespace string) predicate.Predicate {
 	return predicate.NewPredicateFuncs(func(obj client.Object) bool {
 		cm, ok := obj.(*corev1.ConfigMap)
-		return ok && cm.Namespace == namespace &&
-			(cm.Name == globalSelectionConfigMapName || cm.Name == globalStatusConfigMapName)
+		return ok && cm.Namespace == namespace && cm.Name == globalSelectionConfigMapName
 	})
 }
 

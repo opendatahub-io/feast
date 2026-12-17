@@ -28,20 +28,13 @@ write the named selection ConfigMap directly. A disposable ClusterRole in the
 fixture grants the admin group permission to edit only that ConfigMap. Project
 eligibility is checked by looking up its Namespace and requiring it to be
 Active and not terminating. The test covers single-project selection, A-to-B
-movement, clear, invalid multi-project content, and status acknowledgment
-freshness.
+movement, clear, invalid multi-project content, and the resulting
+`GlobalDataRegistry` condition.
 
 The selection ConfigMap's `data.selection.json` contains
 `{"schemaVersion":1,"projects":[{"namespace":"project-name"}]}`; an empty
 `projects` array clears the selection, and schema version 1 permits at most one
-project. The operator writes `data-registry-global-project-status` with
-`data.status.json` as a freshness acknowledgment for the observed selection
-ConfigMap UID and resourceVersion, state (`ready`, `unset`, or `error`), and
-observed Namespace UID. It also retains the last-approved selection tuple and
-any required reapproval tuple. The status ConfigMap is operator-owned and is
-not writable through the selection editor Role.
-
-Diagnostics are published separately as the `GlobalDataRegistry` condition in
+project. Diagnostics are published as the `GlobalDataRegistry` condition in
 the existing `FeatureStore.status.conditions` list. The condition field and
 status schema already exist in the FeatureStore API, so this feature does not
 change the CRD.
@@ -80,8 +73,8 @@ The normal operator make test includes these helper tests.
 | One selected project | Viewer/admin reads succeed, viewer create/patch/delete denied, admin asset creation succeeds. |
 | Tenant isolation | All personas are denied the private project's catalog. |
 | Other privileges | SelfSubjectAccessReview denies Secret list/update/patch and RoleBinding creation for every persona. |
-| Selection editor | Auth.adminGroups can update only the selection ConfigMap; a viewer cannot read it; the status ConfigMap is outside the Role. |
-| Selection lifecycle | Legacy labels grant nothing; selecting A then B moves managed bindings; clearing removes them; invalid multi-project JSON produces an error acknowledgment and no grants. |
+| Selection editor | Auth.adminGroups can update only the selection ConfigMap; a viewer cannot read it. |
+| Selection lifecycle | Legacy labels grant nothing; selecting A then B moves managed bindings; clearing removes them; invalid multi-project JSON produces an error condition and no grants. |
 | Manual curator | An unrelated administrator binding remains effective while Feast moves the selected project. |
 | Auth rotation | Old viewers/admins lose effective access; replacement groups receive expected permissions. |
 | Invalid/missing Auth | Previously active managed grants disappear; valid Auth restores them. |
@@ -89,9 +82,8 @@ The normal operator make test includes these helper tests.
 
 Controller unit tests additionally cover strict JSON/schema validation,
 reserved names, missing or non-Active target Namespaces, selection Role scope,
-missing acknowledgment reapproval, Namespace UID
-replacement, status condition preservation, and cleanup of legacy
-Feast-owned discovery grants.
+Namespace replacement retaining the configured selection, status condition
+preservation, and cleanup of legacy Feast-owned discovery grants.
 
 This matrix does not validate identity-provider group claims, Dashboard project
 selectors, or Secret-backed connection selectors. Those remain RHOAI browser

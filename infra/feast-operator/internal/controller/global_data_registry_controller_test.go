@@ -12,7 +12,6 @@ package controller
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -93,14 +92,6 @@ func newGlobalRegistryTestReconciler(t *testing.T, projectNames ...string) (*Glo
 		},
 	}}
 	objects = append(objects, auth)
-	emptyStatus, err := json.Marshal(globalRegistryStatus{SchemaVersion: 1, State: "unset", Projects: []globalRegistryObservedProject{}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	objects = append(objects, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
-		Name: globalStatusConfigMapName, Namespace: testBackendNamespace, Labels: globalRegistryLabels(),
-	}, Data: map[string]string{globalStatusDataKey: string(emptyStatus)}})
-
 	cl := fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(&feastdevv1.FeatureStore{}, &corev1.Namespace{}).
 		WithObjects(objects...).Build()
@@ -157,19 +148,6 @@ func expectGlobalBindingMissing(t *testing.T, cl client.Client, namespace, name 
 	if !apierrors.IsNotFound(err) {
 		t.Fatalf("expected RoleBinding %s/%s to be absent, got %v", namespace, name, err)
 	}
-}
-
-func readGlobalStatus(t *testing.T, cl client.Client) globalRegistryStatus {
-	t.Helper()
-	cm := &corev1.ConfigMap{}
-	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testBackendNamespace, Name: globalStatusConfigMapName}, cm); err != nil {
-		t.Fatal(err)
-	}
-	var status globalRegistryStatus
-	if err := json.Unmarshal([]byte(cm.Data[globalStatusDataKey]), &status); err != nil {
-		t.Fatal(err)
-	}
-	return status
 }
 
 func readGlobalCondition(t *testing.T, cl client.Client) metav1.Condition {
@@ -278,10 +256,6 @@ func TestGlobalRegistryUnsetIgnoresLabelsAndPreservesFeatureStoreConditions(t *t
 	}
 	expectGlobalBindingMissing(t, cl, project.Name, globalViewerBindingName)
 	expectGlobalBindingMissing(t, cl, project.Name, globalAdminBindingName)
-	status := readGlobalStatus(t, cl)
-	if status.State != "unset" || status.ObservedSelectionUID == "" || status.ObservedSelectionVersion == "" {
-		t.Fatalf("unexpected unset acknowledgment: %#v", status)
-	}
 	store := &feastdevv1.FeatureStore{}
 	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testBackendNamespace, Name: services.DataRegistryCRName}, store); err != nil {
 		t.Fatal(err)
@@ -328,13 +302,9 @@ func TestGlobalRegistrySelectedProjectGrantsAndSelectionEditorRBAC(t *testing.T)
 	if len(binding.Subjects) != 2 || binding.Subjects[0].Name != "admins" || binding.Subjects[1].Name != "shared" {
 		t.Fatalf("selection editors are not Auth.adminGroups: %#v", binding.Subjects)
 	}
-	status := readGlobalStatus(t, cl)
 	condition := readGlobalCondition(t, cl)
-	if status.State != "ready" || len(status.Projects) != 1 || status.Projects[0].NamespaceUID != "project-uid-shared-data" {
-		t.Fatalf("unexpected ready acknowledgment: %#v", status)
-	}
-	if status.ConditionFingerprint != conditionFingerprint(condition) {
-		t.Fatalf("ack fingerprint does not match FeatureStore condition: %s vs %s", status.ConditionFingerprint, conditionFingerprint(condition))
+	if condition.Status != metav1.ConditionTrue || condition.Reason != "Ready" {
+		t.Fatalf("unexpected GlobalDataRegistry condition: %#v", condition)
 	}
 }
 
@@ -352,9 +322,6 @@ func TestGlobalRegistryMovesOnlyTheSelectedCatalogGrant(t *testing.T) {
 	expectGlobalBindingMissing(t, cl, "project-a", globalAdminBindingName)
 	getGlobalBinding(t, cl, "project-b", globalViewerBindingName)
 	getGlobalBinding(t, cl, "project-b", globalAdminBindingName)
-	if got := readGlobalStatus(t, cl); got.Projects[0].Namespace != "project-b" {
-		t.Fatalf("status still reports old project: %#v", got)
-	}
 }
 
 func TestGlobalRegistrySelectionChangeDuringReconcileClearsStaleGrant(t *testing.T) {
@@ -363,13 +330,9 @@ func TestGlobalRegistrySelectionChangeDuringReconcileClearsStaleGrant(t *testing
 	if err := reconcileGlobalRegistry(t, r); err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := r.readStatusSnapshot(context.Background(), testBackendNamespace)
-	if err != nil {
-		t.Fatal(err)
-	}
 	setGlobalSelection(t, cl, `{"schemaVersion":1,"projects":[{"namespace":"project-b"}]}`)
-	err = r.acknowledge(context.Background(), testBackendNamespace, selection, snapshot,
-		readGlobalStatus(t, cl), metav1.ConditionTrue, "Ready", "stale project selection")
+	err := r.updateConditionForSelection(context.Background(), testBackendNamespace, selection,
+		metav1.ConditionTrue, "Ready", "stale project selection")
 	if err == nil {
 		t.Fatal("expected stale selection acknowledgment to request a retry")
 	}
@@ -397,10 +360,6 @@ func TestGlobalRegistryRejectsInvalidDirectSelectionAndCleansOwnedGrants(t *test
 	expectGlobalBindingMissing(t, cl, "project-a", globalViewerBindingName)
 	expectGlobalBindingMissing(t, cl, "project-a", globalAdminBindingName)
 	expectGlobalBindingMissing(t, cl, "project-b", globalViewerBindingName)
-	status := readGlobalStatus(t, cl)
-	if status.State != "error" || status.LastApproved == nil || status.LastApproved.Namespace != "project-a" {
-		t.Fatalf("error acknowledgment lost approval history: %#v", status)
-	}
 	condition := readGlobalCondition(t, cl)
 	if condition.Reason != "TooManyProjects" || condition.Status != metav1.ConditionFalse {
 		t.Fatalf("unexpected invalid-selection condition: %#v", condition)
@@ -449,47 +408,12 @@ func TestGlobalRegistryAuthUnavailableRemovesAllManagedAccess(t *testing.T) {
 	expectGlobalBindingMissing(t, cl, "shared-data", globalViewerBindingName)
 	expectGlobalBindingMissing(t, cl, "shared-data", globalAdminBindingName)
 	expectGlobalBindingMissing(t, cl, testBackendNamespace, globalSelectionAdminBindingName)
-	if status := readGlobalStatus(t, cl); status.State != "error" || status.LastApproved == nil {
-		t.Fatalf("Auth failure was not acknowledged while retaining approval history: %#v", status)
-	}
 	if condition := readGlobalCondition(t, cl); condition.Reason != "AuthUnavailable" {
 		t.Fatalf("unexpected Auth failure condition: %#v", condition)
 	}
 }
 
-func TestGlobalRegistryMissingAcknowledgmentRequiresLaterSelectionUpdate(t *testing.T) {
-	r, cl := newGlobalRegistryTestReconciler(t, "shared-data")
-	if err := cl.Delete(context.Background(), &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
-		Name: globalStatusConfigMapName, Namespace: testBackendNamespace,
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	selection := setGlobalSelection(t, cl, "{\"schemaVersion\":1,\"projects\":[{\"namespace\":\"shared-data\"}]}")
-	if err := reconcileGlobalRegistry(t, r); err != nil {
-		t.Fatal(err)
-	}
-	status := readGlobalStatus(t, cl)
-	if status.State != "error" || status.ReapprovalRequired == nil ||
-		status.ReapprovalRequired.SelectionResourceVersion != selection.ResourceVersion {
-		t.Fatalf("missing history was not blocked: %#v", status)
-	}
-	expectGlobalBindingMissing(t, cl, "shared-data", globalViewerBindingName)
-	if err := reconcileGlobalRegistry(t, r); err != nil {
-		t.Fatal(err)
-	}
-	expectGlobalBindingMissing(t, cl, "shared-data", globalAdminBindingName)
-
-	setGlobalSelection(t, cl, "{\"schemaVersion\":1,\"projects\":[{\"namespace\":\"shared-data\"}]}")
-	if err := reconcileGlobalRegistry(t, r); err != nil {
-		t.Fatal(err)
-	}
-	if status := readGlobalStatus(t, cl); status.State != "ready" || status.ReapprovalRequired != nil {
-		t.Fatalf("later selection update did not reapprove: %#v", status)
-	}
-	getGlobalBinding(t, cl, "shared-data", globalViewerBindingName)
-}
-
-func TestGlobalRegistryNamespaceUIDReplacementRequiresReapproval(t *testing.T) {
+func TestGlobalRegistryNamespaceReplacementRetainsSelection(t *testing.T) {
 	r, cl := newGlobalRegistryTestReconciler(t, "shared-data")
 	setGlobalSelection(t, cl, "{\"schemaVersion\":1,\"projects\":[{\"namespace\":\"shared-data\"}]}")
 	if err := reconcileGlobalRegistry(t, r); err != nil {
@@ -510,26 +434,9 @@ func TestGlobalRegistryNamespaceUIDReplacementRequiresReapproval(t *testing.T) {
 	if err := reconcileGlobalRegistry(t, r); err != nil {
 		t.Fatal(err)
 	}
-	status := readGlobalStatus(t, cl)
-	if status.State != "error" || status.ReapprovalRequired == nil ||
-		status.ReapprovalRequired.NamespaceUID != string(replacement.UID) {
-		t.Fatalf("replacement Namespace was not blocked: %#v", status)
-	}
-	if condition := readGlobalCondition(t, cl); condition.Reason != "UIDChanged" {
-		t.Fatalf("unexpected replacement condition: %#v", condition)
-	}
-	expectGlobalBindingMissing(t, cl, "shared-data", globalViewerBindingName)
-	if err := reconcileGlobalRegistry(t, r); err != nil {
-		t.Fatal(err)
-	}
-	expectGlobalBindingMissing(t, cl, "shared-data", globalViewerBindingName)
-
-	setGlobalSelection(t, cl, "{\"schemaVersion\":1,\"projects\":[{\"namespace\":\"shared-data\"}]}")
-	if err := reconcileGlobalRegistry(t, r); err != nil {
-		t.Fatal(err)
-	}
-	if status := readGlobalStatus(t, cl); status.State != "ready" || status.LastApproved.NamespaceUID != string(replacement.UID) {
-		t.Fatalf("reapproved selection did not become ready: %#v", status)
+	getGlobalBinding(t, cl, "shared-data", globalViewerBindingName)
+	if condition := readGlobalCondition(t, cl); condition.Reason != "Ready" || condition.Status != metav1.ConditionTrue {
+		t.Fatalf("replacement Namespace did not retain selected project access: %#v", condition)
 	}
 }
 

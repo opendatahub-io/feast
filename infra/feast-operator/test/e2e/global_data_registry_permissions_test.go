@@ -45,9 +45,7 @@ const globalRegistryBackend = capabilities.DefaultDataRegistryNamespace
 
 const (
 	globalSelectionConfigMap = "data-registry-global-project-selection"
-	globalStatusConfigMap    = "data-registry-global-project-status"
 	globalSelectionDataKey   = "selection.json"
-	globalStatusDataKey      = "status.json"
 )
 
 type globalRegistryPersona struct {
@@ -125,7 +123,7 @@ func runGlobalRegistryPermissionMatrix(ctx SpecContext) {
 	f.setCapability("true")
 	f.installBackend()
 	f.waitForBackend()
-	f.waitForGlobalStatus("unset", "")
+	f.waitForGlobalCondition(metav1.ConditionTrue, "Unset")
 	f.openProxy()
 	DeferCleanup(func() {
 		if f.closeForward != nil {
@@ -143,14 +141,14 @@ func runGlobalRegistryPermissionMatrix(ctx SpecContext) {
 
 	By("granting one project through an admin's direct ConfigMap edit")
 	f.setSelection(f.projects[0])
-	f.waitForGlobalStatus("ready", f.projects[0])
+	f.waitForGlobalCondition(metav1.ConditionTrue, "Ready")
 	f.expectGrantsFor(f.projects[0], []string{f.viewer.group}, []string{f.admin.group})
 	f.checkPermissionMatrix(f.projects[0])
 	f.checkSecretAndRBACBoundaries(f.projects[0])
 
 	By("moving grants atomically from project A to project B")
 	f.setSelection(f.projects[1])
-	f.waitForGlobalStatus("ready", f.projects[1])
+	f.waitForGlobalCondition(metav1.ConditionTrue, "Ready")
 	expectEventuallyNoGlobalRegistryResources(f.projects[0])
 	f.expectGrantsFor(f.projects[1], []string{f.viewer.group}, []string{f.admin.group})
 	f.expectRead(f.viewer, f.projects[0], http.StatusForbidden)
@@ -172,10 +170,10 @@ func runGlobalRegistryPermissionMatrix(ctx SpecContext) {
 
 	By("clearing selection and rejecting invalid direct data")
 	f.setSelection()
-	f.waitForGlobalStatus("unset", "")
+	f.waitForGlobalCondition(metav1.ConditionTrue, "Unset")
 	f.expectNoGrants()
 	f.setSelection(f.projects[0], f.projects[1])
-	f.waitForGlobalStatus("error", "")
+	f.waitForGlobalCondition(metav1.ConditionFalse, "TooManyProjects")
 	Eventually(func() (string, error) {
 		data, err := runKubectlPoll("get", "featurestore", services.DataRegistryCRName, "-n", globalRegistryBackend,
 			"-o", fmt.Sprintf("jsonpath={.status.conditions[?(@.type=='%s')].reason}", feastdevv1.GlobalDataRegistryConditionType))
@@ -274,8 +272,6 @@ func (f *globalRegistryFixture) checkSelectionEditorBoundary() {
 	Expect(err).NotTo(HaveOccurred())
 	_, err = f.viewer.client.CoreV1().ConfigMaps(globalRegistryBackend).Get(f.ctx, globalSelectionConfigMap, metav1.GetOptions{})
 	Expect(apierrors.IsForbidden(err)).To(BeTrue(), "ordinary users must not read or edit the selection through the admin Role")
-	_, err = f.admin.client.CoreV1().ConfigMaps(globalRegistryBackend).Get(f.ctx, globalStatusConfigMap, metav1.GetOptions{})
-	Expect(apierrors.IsForbidden(err)).To(BeTrue(), "the admin Role must not grant access to the Feast status ConfigMap")
 }
 
 func (f *globalRegistryFixture) installBackend() {
@@ -324,40 +320,20 @@ func (f *globalRegistryFixture) waitForBackendPhase(phase string) {
 	}, "5m", "2s").Should(Equal(phase))
 }
 
-func (f *globalRegistryFixture) waitForGlobalStatus(want, project string) {
+func (f *globalRegistryFixture) waitForGlobalCondition(wantStatus metav1.ConditionStatus, wantReason string) {
 	Eventually(func() error {
-		selection, err := f.client.CoreV1().ConfigMaps(globalRegistryBackend).Get(f.ctx, globalSelectionConfigMap, metav1.GetOptions{})
+		conditionStatus, err := runKubectlPoll("get", "featurestore", services.DataRegistryCRName, "-n", globalRegistryBackend,
+			"-o", fmt.Sprintf("jsonpath={.status.conditions[?(@.type=='%s')].status}", feastdevv1.GlobalDataRegistryConditionType))
 		if err != nil {
 			return err
 		}
-		cm, err := f.client.CoreV1().ConfigMaps(globalRegistryBackend).Get(f.ctx, globalStatusConfigMap, metav1.GetOptions{})
+		conditionReason, err := runKubectlPoll("get", "featurestore", services.DataRegistryCRName, "-n", globalRegistryBackend,
+			"-o", fmt.Sprintf("jsonpath={.status.conditions[?(@.type=='%s')].reason}", feastdevv1.GlobalDataRegistryConditionType))
 		if err != nil {
 			return err
 		}
-		var status map[string]any
-		if err := json.Unmarshal([]byte(cm.Data[globalStatusDataKey]), &status); err != nil {
-			return err
-		}
-		state, _ := status["state"].(string)
-		selectionUID, _ := status["observedSelectionUID"].(string)
-		selectionRV, _ := status["observedSelectionResourceVersion"].(string)
-		if state != want || selectionUID != string(selection.UID) || selectionRV != selection.ResourceVersion {
-			return fmt.Errorf("status is %s for %s/%s; want current %s", state, selectionUID, selectionRV, want)
-		}
-		projects, _ := status["projects"].([]any)
-		if project == "" {
-			if len(projects) != 0 {
-				return fmt.Errorf("status still reports projects: %#v", projects)
-			}
-		} else {
-			if len(projects) != 1 {
-				return fmt.Errorf("status projects are %#v, want %s", projects, project)
-			}
-			item, _ := projects[0].(map[string]any)
-			namespace, _ := item["namespace"].(string)
-			if namespace != project {
-				return fmt.Errorf("status project is %q, want %s", namespace, project)
-			}
+		if string(conditionStatus) != string(wantStatus) || string(conditionReason) != wantReason {
+			return fmt.Errorf("GlobalDataRegistry condition is %s/%s; want %s/%s", conditionStatus, conditionReason, wantStatus, wantReason)
 		}
 		return nil
 	}, "2m", "2s").Should(Succeed())
