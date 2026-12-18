@@ -1,0 +1,164 @@
+name: Downstream merge check
+
+# Test-merges this PR into RHDS main the way the sync bot does, so any conflict gets fixed right here.
+
+on:
+  pull_request:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: downstream-merge-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  DOWNSTREAM_REPO: https://github.com/red-hat-data-services/feast.git
+  DOWNSTREAM_BRANCH: main
+  # Same ignore list the sync bot uses, keep them in step.
+  IGNORE_FILES: ".tekton/*, .github/workflows/trigger-konflux-nightly.yaml, .github/workflows/localcloud.yml, .github/renovate.json, .tekton/*.yaml"
+  # Flip to "true" once DevOps adds the feast-timestamps driver to the sync job.
+  TIMESTAMP_DRIVER: "false"
+
+jobs:
+  merge-check:
+    name: Downstream merge check
+    if: ${{ github.repository == 'opendatahub-io/feast' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch downstream branch
+        run: |
+          git fetch --no-tags "$DOWNSTREAM_REPO" \
+            "+refs/heads/${DOWNSTREAM_BRANCH}:refs/remotes/downstream/${DOWNSTREAM_BRANCH}"
+
+      - name: Test-merge into downstream
+        run: |
+          set -uo pipefail
+
+          git config user.name "downstream-merge-check"
+          git config user.email "downstream-merge-check@users.noreply.github.com"
+
+          # HEAD is this PR merged into master, HEAD^1 is master itself.
+          pr_merge=$(git rev-parse HEAD)
+          odh_base=$(git rev-parse HEAD^1)
+          downstream="downstream/${DOWNSTREAM_BRANCH}"
+
+          git config merge.ours.driver true
+          if [[ "$TIMESTAMP_DRIVER" == true ]]; then
+            # shellcheck disable=SC2016
+            git config merge.feast-timestamps.driver \
+              'bash "$(git rev-parse --show-toplevel)/scripts/merge-timestamp-lines.sh" %O %A %B %L %P'
+          fi
+
+          IFS=',' read -r -a raw_exclusions <<< "$IGNORE_FILES"
+          exclusions=()
+          for entry in "${raw_exclusions[@]}"; do
+            entry="${entry#"${entry%%[![:space:]]*}"}"
+            entry="${entry%"${entry##*[![:space:]]}"}"
+            [[ -n "$entry" ]] && exclusions+=("$entry")
+          done
+
+          : > .git/info/attributes
+          for exclusion in "${exclusions[@]}"; do
+            if [[ "$exclusion" == */ ]]; then
+              echo "${exclusion}** merge=ours" >> .git/info/attributes
+            elif [[ "$exclusion" == */\*\* ]]; then
+              echo "$exclusion merge=ours" >> .git/info/attributes
+            elif [[ "$exclusion" == */\* ]]; then
+              echo "${exclusion%\*}** merge=ours" >> .git/info/attributes
+            else
+              echo "$exclusion merge=ours" >> .git/info/attributes
+            fi
+          done
+
+          is_excluded() {
+            local pattern
+            for pattern in "${exclusions[@]}"; do
+              [[ "$pattern" == */ ]] && pattern="${pattern}*"
+              # shellcheck disable=SC2053
+              [[ "$1" == $pattern ]] && return 0
+            done
+            return 1
+          }
+
+          sync_conflicts() {
+            local output status file
+            local -a files
+            git checkout -q --detach "$downstream"
+            output=$(git merge --no-commit --no-ff --no-edit "$1" 2>&1)
+            status=$?
+            mapfile -t files < <(git diff --name-only --diff-filter=U)
+            git merge --abort >/dev/null 2>&1 || git reset -q --hard
+            if [[ $status -ne 0 && ${#files[@]} -eq 0 ]]; then
+              echo "$output" >&2
+              return 2
+            fi
+            for file in "${files[@]}"; do
+              is_excluded "$file" || echo "$file"
+            done
+          }
+
+          if ! base_out=$(sync_conflicts "$odh_base"); then
+            echo "::error::Merging master into ${DOWNSTREAM_REPO} ${DOWNSTREAM_BRANCH} failed without conflicted files."
+            exit 1
+          fi
+          if ! pr_out=$(sync_conflicts "$pr_merge"); then
+            echo "::error::Merging this PR into ${DOWNSTREAM_REPO} ${DOWNSTREAM_BRANCH} failed without conflicted files."
+            exit 1
+          fi
+
+          mapfile -t base_conflicts < <(printf '%s' "$base_out" | sed '/^$/d')
+          mapfile -t pr_conflicts < <(printf '%s' "$pr_out" | sed '/^$/d')
+          new_conflicts=()
+          for file in "${pr_conflicts[@]}"; do
+            printf '%s\n' "${base_conflicts[@]}" | grep -qxF -- "$file" || new_conflicts+=("$file")
+          done
+
+          if [[ ${#base_conflicts[@]} -gt 0 ]]; then
+            echo "::warning::master already conflicts with downstream ${DOWNSTREAM_BRANCH} (not caused by this PR): ${base_conflicts[*]}"
+            {
+              echo "### master already conflicts with downstream"
+              echo
+              echo "The ODH -> RHDS sync fails on these files today. This PR did not cause it."
+              echo
+              # shellcheck disable=SC2016
+              printf -- '- `%s`\n' "${base_conflicts[@]}"
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [[ ${#new_conflicts[@]} -eq 0 ]]; then
+            echo "This PR merges cleanly into ${DOWNSTREAM_REPO} ${DOWNSTREAM_BRANCH}."
+            exit 0
+          fi
+
+          {
+            echo "### This PR conflicts with downstream"
+            echo
+            echo "After this PR merges, the ODH -> RHDS sync would fail on:"
+            echo
+            # shellcheck disable=SC2016
+            printf -- '- `%s`\n' "${new_conflicts[@]}"
+            echo
+            echo "RHDS changed the same lines. Bring the RHDS change into this PR, or leave those lines"
+            echo "as RHDS has them. To see the conflict locally:"
+            echo
+            echo '```bash'
+            echo "git fetch ${DOWNSTREAM_REPO} ${DOWNSTREAM_BRANCH}"
+            echo "git checkout --detach FETCH_HEAD"
+            echo "git merge --no-commit <your-branch>"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for file in "${new_conflicts[@]}"; do
+            echo "::error file=${file}::Conflicts with ${DOWNSTREAM_REPO} ${DOWNSTREAM_BRANCH}. The ODH -> RHDS sync would fail on this file."
+          done
+          exit 1

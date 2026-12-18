@@ -1,0 +1,3 @@
+# During the ODH -> RHDS sync, timestamp-only conflicts take ODH's line, anything else still fails.
+.secrets.baseline merge=feast-timestamps
+infra/feast-operator/bundle/manifests/feast-operator.clusterserviceversion.yaml merge=feast-timestamps
