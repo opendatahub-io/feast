@@ -99,6 +99,7 @@ func TestLoadDataRegistryNamespaceFromConfigMap(t *testing.T) {
 			KeyFeatureStoreEnabled:   "true",
 			KeyDataRegistryEnabled:   "true",
 			KeyDataRegistryNamespace: "rhoai-data-registry",
+			KeyDashboardNamespace:    " redhat-ods-applications ",
 		},
 	}
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm).Build()
@@ -109,6 +110,9 @@ func TestLoadDataRegistryNamespaceFromConfigMap(t *testing.T) {
 	}
 	if cfg.DataRegistryNamespace != "rhoai-data-registry" {
 		t.Fatalf("expected DR namespace %q, got %q", "rhoai-data-registry", cfg.DataRegistryNamespace)
+	}
+	if cfg.DataRegistryDashboardNamespace != "redhat-ods-applications" {
+		t.Fatalf("expected Dashboard namespace to be trimmed, got %q", cfg.DataRegistryDashboardNamespace)
 	}
 }
 

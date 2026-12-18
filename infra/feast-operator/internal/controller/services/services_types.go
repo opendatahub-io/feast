@@ -66,6 +66,12 @@ const (
 	// Deployment with a kube-rbac-proxy sidecar is deployed instead.
 	DataRegistryAnnotation = "dataregistry.opendatahub.io/enabled"
 
+	// DataRegistrySelectionBootstrappedAnnotation records that the initial global
+	// project selection ConfigMap was created or observed. It prevents a later
+	// deletion from silently resetting the selection while keeping status
+	// conditions available for reporting by the global registry controller.
+	DataRegistrySelectionBootstrappedAnnotation = "feast.dev/data-registry-selection-bootstrapped"
+
 	// Data Registry env var names injected into the data-registry-server container.
 	DataRegistryEnabledEnvVar      = "DATA_REGISTRY_ENABLED"
 	DataRegistrySARApiGroupEnvVar  = "DATA_REGISTRY_SAR_API_GROUP"

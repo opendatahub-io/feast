@@ -78,7 +78,7 @@ func (feast *FeastServices) validateDataRegistryNamespace() error {
 	); err != nil {
 		return fmt.Errorf("failed to read namespace %q for data-registry label check: %w", nsName, err)
 	}
-	if !namespaceDesignatedForDataRegistry(ns) {
+	if !IsDataRegistryNamespace(ns) {
 		return fmt.Errorf(
 			"namespace %q is not designated for the data registry "+
 				"(missing required label %s=true or %s=true); "+
@@ -90,14 +90,16 @@ func (feast *FeastServices) validateDataRegistryNamespace() error {
 	return nil
 }
 
-func namespaceDesignatedForDataRegistry(ns *corev1.Namespace) bool {
-	if ns == nil || ns.Labels == nil {
+// IsDataRegistryNamespace reports whether the platform designated a namespace
+// to host the singleton Data Registry backend.
+func IsDataRegistryNamespace(ns *corev1.Namespace) bool {
+	if ns == nil {
 		return false
 	}
-	if ns.Labels[DataRegistryNamespaceLabel] == "true" {
+	if ns.GetLabels()[DataRegistryNamespaceLabel] == "true" {
 		return true
 	}
-	return ns.Labels[DataRegistryPlatformNamespaceLabel] == "true"
+	return ns.GetLabels()[DataRegistryPlatformNamespaceLabel] == "true"
 }
 
 // IsDataRegistryCREnabled reports whether the CR carries the canonical data-registry annotation.
@@ -155,6 +157,9 @@ func (feast *FeastServices) deployDataRegistry() error {
 	if !feast.isDataRegistryEnabled() {
 		return feast.CleanupDataRegistry()
 	}
+	if err := feast.ensureGlobalProjectSelectionConfigMap(); err != nil {
+		return err
+	}
 
 	// Ensure the finalizer is present so that cluster-scoped resources are
 	// cleaned up even if the operator pod restarts between the CR deletion and
@@ -191,6 +196,50 @@ func (feast *FeastServices) deployDataRegistry() error {
 	if err := feast.createOrDeleteDataRegistryServiceMonitor(); err != nil {
 		logger := log.FromContext(feast.Handler.Context)
 		logger.Error(err, "Failed to apply Data Registry ServiceMonitor; continuing without metrics scrape")
+	}
+	return nil
+}
+
+// ensureGlobalProjectSelectionConfigMap bootstraps the selection object once
+// while the Data Registry FeatureStore is first installed. A FeatureStore
+// annotation records completion so status conditions remain reporting-only
+// and a later runtime deletion does not silently reset administrator data.
+func (feast *FeastServices) ensureGlobalProjectSelectionConfigMap() error {
+	cr := feast.Handler.FeatureStore
+	if cr.Annotations[DataRegistrySelectionBootstrappedAnnotation] == "true" {
+		return nil
+	}
+	key := types.NamespacedName{Namespace: cr.Namespace, Name: "data-registry-global-project-selection"}
+	current := &corev1.ConfigMap{}
+	if err := feast.Handler.Client.Get(feast.Handler.Context, key, current); err == nil {
+		return feast.markGlobalProjectSelectionBootstrapped()
+	} else if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("read global project selection ConfigMap: %w", err)
+	}
+	selection := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: key.Name, Namespace: key.Namespace,
+			Labels: map[string]string{"app.kubernetes.io/managed-by": "feast-operator"},
+		},
+		Data: map[string]string{"selection.json": `{"schemaVersion":1,"projects":[]}`},
+	}
+	if err := feast.Handler.Client.Create(feast.Handler.Context, selection); err != nil && !apierrors.IsAlreadyExists(err) {
+		return fmt.Errorf("create global project selection ConfigMap: %w", err)
+	}
+	return feast.markGlobalProjectSelectionBootstrapped()
+}
+
+func (feast *FeastServices) markGlobalProjectSelectionBootstrapped() error {
+	cr := feast.Handler.FeatureStore
+	if cr.Annotations == nil {
+		cr.Annotations = make(map[string]string)
+	}
+	if cr.Annotations[DataRegistrySelectionBootstrappedAnnotation] == "true" {
+		return nil
+	}
+	cr.Annotations[DataRegistrySelectionBootstrappedAnnotation] = "true"
+	if err := feast.Handler.Client.Update(feast.Handler.Context, cr); err != nil {
+		return fmt.Errorf("mark global project selection as bootstrapped: %w", err)
 	}
 	return nil
 }

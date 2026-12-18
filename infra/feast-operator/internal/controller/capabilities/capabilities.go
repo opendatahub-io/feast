@@ -44,6 +44,7 @@ const (
 	KeyFeatureStoreEnabled       = "featureStoreEnabled"
 	KeyDataRegistryEnabled       = "dataRegistryEnabled"
 	KeyDataRegistryNamespace     = "dataRegistryNamespace"
+	KeyDashboardNamespace        = "dashboardNamespace"
 	DefaultDataRegistryNamespace = "rhoai-data-registry"
 
 	podNamespaceEnvVar                 = "POD_NAMESPACE"
@@ -55,7 +56,10 @@ type Config struct {
 	FeatureStoreEnabled   bool
 	DataRegistryEnabled   bool
 	DataRegistryNamespace string
-	PlatformConfigPresent bool
+	// DataRegistryDashboardNamespace is supplied by the platform module
+	// operator so global project validation can exclude the Dashboard namespace.
+	DataRegistryDashboardNamespace string
+	PlatformConfigPresent          bool
 	// PlatformConfigTerminating is true when the ConfigMap exists but carries a
 	// deletionTimestamp, i.e. it is being deleted and the deletion is held by
 	// finalizers. The object and its data remain readable in this state.
@@ -78,7 +82,7 @@ func IsPlatformCapabilitiesRequired() bool {
 // FEAST_PLATFORM_CAPABILITIES_REQUIRED:
 //   - "true": returns an error so the controller blocks reconciliation
 //   - unset/false: both capabilities default to enabled (standalone mode)
-func Load(ctx context.Context, c client.Client) (Config, error) {
+func Load(ctx context.Context, c client.Reader) (Config, error) {
 	defaults := Config{
 		FeatureStoreEnabled:   true,
 		DataRegistryEnabled:   true,
@@ -155,6 +159,9 @@ func Load(ctx context.Context, c client.Client) (Config, error) {
 		if trimmed != "" {
 			out.DataRegistryNamespace = trimmed
 		}
+	}
+	if v, ok := cm.Data[KeyDashboardNamespace]; ok {
+		out.DataRegistryDashboardNamespace = strings.TrimSpace(v)
 	}
 
 	return out, nil
