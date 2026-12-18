@@ -307,8 +307,16 @@ class RestRegistryServer:
             DataRegistryRequestMetricsMiddleware,
             start_data_registry_metrics_server,
         )
+        from feast.api.registry.rest.structured_logging import (
+            DataRegistryRequestLoggingMiddleware,
+            apply_log_level,
+            configure_json_logging,
+        )
 
+        configure_json_logging()
+        apply_log_level(logger)
         self.app.add_middleware(DataRegistryRequestMetricsMiddleware)
+        self.app.add_middleware(DataRegistryRequestLoggingMiddleware)
 
         try:
             start_data_registry_metrics_server(port=8000)
@@ -375,6 +383,8 @@ class RestRegistryServer:
         via a pre-built socket; any other host falls back to plain uvicorn.run."""
         import uvicorn
 
+        from feast.api.registry.rest.structured_logging import uvicorn_log_kwargs
+
         sync_registry_project_protection(self.store)
 
         ssl_kwargs: dict = {}
@@ -393,7 +403,7 @@ class RestRegistryServer:
                 f"REST registry server listening on {scheme}://localhost:{port}"
             )
             sock = _make_dual_stack_socket(port)
-            config = uvicorn.Config(self.app, **ssl_kwargs)
+            config = uvicorn.Config(self.app, **ssl_kwargs, **uvicorn_log_kwargs())
             uvicorn.Server(config).run(sockets=[sock])
         else:
             logger.info(
@@ -401,4 +411,6 @@ class RestRegistryServer:
                 f"{'TLS(SSL)' if ssl_kwargs else 'non-TLS(SSL)'} mode"
             )
             logger.info(f"REST registry server listening on {scheme}://{host}:{port}")
-            uvicorn.run(self.app, host=host, port=port, **ssl_kwargs)
+            uvicorn.run(
+                self.app, host=host, port=port, **ssl_kwargs, **uvicorn_log_kwargs()
+            )
