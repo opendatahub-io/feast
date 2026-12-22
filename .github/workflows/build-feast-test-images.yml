@@ -1,0 +1,236 @@
+# Build/push combined Feast e2e test image (no Go toolchain at test time).
+#
+#   quay.io/opendatahub/feast-tests:latest   (default; on merge to master when e2e paths change)
+#   quay.io/opendatahub/feast-tests:<tag>-<feast-sha>  (immutable)
+#
+# Quay repo is fixed (not a workflow input). Image contains precompiled binaries for:
+#   - feast-module-operator e2e
+#   - feast-operator e2e + e2e_rhoai
+# Select a tier at runtime with -testTier=Smoke|Tier1|FeatureStore.
+# FEAST_TEST still selects one binary for the Robot path.
+#
+# Dockerfile: infra/feast-operator/test/e2e_rhoai/hack/feast-test-images/Dockerfile.e2e-test
+# Source branches are configurable (defaults: feast master, module main).
+#
+# Secrets: QUAY_ODH_FEAST_USERNAME, QUAY_ODH_FEAST_TOKEN
+name: Build and Push Feast test images
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - "infra/feast-operator/test/e2e/**"
+      - "infra/feast-operator/test/e2e_rhoai/**"
+      - "infra/feast-operator/test/e2e_rhoai/hack/feast-test-images/**"
+      - ".github/workflows/build-feast-test-images.yml"
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: >
+          Image tag to push to quay.io/opendatahub/feast-tests (overwrites).
+          Default latest. Master merges that touch e2e / e2e_rhoai (or this
+          workflow) also publish latest.
+        required: true
+        type: string
+        default: "latest"
+      feast_repo:
+        description: >
+          GitHub repo (owner/name) with feast-operator e2e sources.
+          Default opendatahub-io/feast; use a fork if needed.
+        required: false
+        type: string
+        default: opendatahub-io/feast
+      feast_branch:
+        description: >
+          Branch, tag, or SHA on feast_repo to build from (default master).
+        required: false
+        type: string
+        default: master
+      module_repo:
+        description: >
+          GitHub repo (owner/name) with feast-module-operator e2e sources.
+          Default opendatahub-io/feast-module-operator.
+        required: false
+        type: string
+        default: opendatahub-io/feast-module-operator
+      module_branch:
+        description: >
+          Branch, tag, or SHA on module_repo to build from (default main).
+        required: false
+        type: string
+        default: main
+      notebook_image:
+        description: >
+          NOTEBOOK_IMAGE recorded in the test image. Changes often.
+          Set this on each dispatch. The build stores the reference and does not pull the image.
+        required: true
+        type: string
+        default: "quay.io/rhoai/odh-workbench-jupyter-datascience-cpu-py312-rhel9@sha256:b8bf8aaaf63f71c3fa19b3827fd16bc8506b81a5ee5f279e6b4358092021c9e6"
+      feast_version:
+        description: >
+          FEAST_VERSION recorded in the test image for notebook tests. Changes often.
+          Set this on each dispatch.
+        required: true
+        type: string
+        default: "0.67.0+rhaiv.1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: feast-tests-${{ github.workflow }}-${{ github.event.inputs.image_tag || 'latest' }}
+  cancel-in-progress: false
+
+jobs:
+  build-push:
+    runs-on: ubuntu-latest
+    env:
+      # Fixed destination — not a workflow_dispatch input.
+      QUAY_REPO: quay.io/opendatahub/feast-tests
+      FEAST_REPO: ${{ github.event.inputs.feast_repo || 'opendatahub-io/feast' }}
+      FEAST_BRANCH: ${{ github.event.inputs.feast_branch || 'master' }}
+      MODULE_REPO: ${{ github.event.inputs.module_repo || 'opendatahub-io/feast-module-operator' }}
+      MODULE_BRANCH: ${{ github.event.inputs.module_branch || 'main' }}
+      NOTEBOOK_IMAGE: ${{ github.event.inputs.notebook_image || 'quay.io/rhoai/odh-workbench-jupyter-datascience-cpu-py312-rhel9@sha256:b8bf8aaaf63f71c3fa19b3827fd16bc8506b81a5ee5f279e6b4358092021c9e6' }}
+      FEAST_VERSION: ${{ github.event.inputs.feast_version || '0.67.0+rhaiv.1' }}
+      # Fixed — not a workflow_dispatch input (override at runtime if needed).
+      APPLICATIONS_NAMESPACE: redhat-ods-applications
+      IMAGE_DIR: workflow/infra/feast-operator/test/e2e_rhoai/hack/feast-test-images
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: false
+          swap-storage: false
+          tool-cache: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Quay.io
+        uses: docker/login-action@v3
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_ODH_FEAST_USERNAME }}
+          password: ${{ secrets.QUAY_ODH_FEAST_TOKEN }}
+
+      - name: Checkout workflow repo (Dockerfile)
+        uses: actions/checkout@v4
+        with:
+          path: workflow
+          fetch-depth: 1
+
+      - name: Checkout feast (operator e2e source)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.FEAST_REPO }}
+          ref: ${{ env.FEAST_BRANCH }}
+          path: feast
+          fetch-depth: 1
+
+      - name: Checkout feast-module-operator
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.MODULE_REPO }}
+          ref: ${{ env.MODULE_BRANCH }}
+          path: feast-module-operator
+          fetch-depth: 1
+          token: ${{ secrets.SYNC_STABLE_PAT != '' && secrets.SYNC_STABLE_PAT || github.token }}
+
+      - name: Resolve image tag
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Merge/push to master always publishes :latest. Dispatch defaults to latest.
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            raw="latest"
+          else
+            raw="$(echo "${{ github.event.inputs.image_tag }}" | xargs)"
+          fi
+          raw="${raw#feast-}"
+          raw="${raw#FEAST-}"
+          if [[ -z "${raw}" || "${raw}" == *","* ]]; then
+            echo "Provide a single image tag (default latest), not a comma-separated list." >&2
+            exit 1
+          fi
+          echo "tag=${raw}" >> "$GITHUB_OUTPUT"
+          echo "Building ${QUAY_REPO}:${raw}"
+
+      - name: Record SHAs
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "feast_sha=$(git -C feast rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "module_sha=$(git -C feast-module-operator rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "feast ${FEAST_REPO}@${FEAST_BRANCH} HEAD=$(git -C feast rev-parse --short HEAD)"
+          echo "module ${MODULE_REPO}@${MODULE_BRANCH} HEAD=$(git -C feast-module-operator rev-parse --short HEAD)"
+
+      - name: Resolve tags (always overwrite moving tag)
+        id: tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ steps.ver.outputs.tag }}"
+          if [[ -z "${feast_sha:-}" ]]; then
+            echo "feast_sha is empty; cannot publish an immutable tag." >&2
+            exit 1
+          fi
+          combined="${QUAY_REPO}:${tag}"
+          pinned="${QUAY_REPO}:${tag}-${feast_sha}"
+          echo "combined=${combined}" >> "$GITHUB_OUTPUT"
+          echo "pinned=${pinned}" >> "$GITHUB_OUTPUT"
+          if docker manifest inspect "${combined}" >/dev/null 2>&1; then
+            echo "Tag ${combined} exists — will overwrite."
+            echo "override=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Tag ${combined} is new."
+            echo "override=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Also pushing immutable tag ${pinned}"
+
+      - name: Build/push image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ env.IMAGE_DIR }}
+          file: ${{ env.IMAGE_DIR }}/Dockerfile.e2e-test
+          build-contexts: |
+            module=feast-module-operator
+            operator=feast/infra/feast-operator
+          push: true
+          tags: |
+            ${{ steps.tags.outputs.combined }}
+            ${{ steps.tags.outputs.pinned }}
+          build-args: |
+            NOTEBOOK_IMAGE=${{ env.NOTEBOOK_IMAGE }}
+            FEAST_VERSION=${{ env.FEAST_VERSION }}
+            APPLICATIONS_NAMESPACE=${{ env.APPLICATIONS_NAMESPACE }}
+          provenance: false
+
+      - name: Summary
+        shell: bash
+        run: |
+          {
+            echo "### feast e2e image"
+            echo "- quay repo (fixed): \`${{ env.QUAY_REPO }}\`"
+            echo "- pushed: \`${{ steps.tags.outputs.combined }}\`"
+            echo "- immutable: \`${{ steps.tags.outputs.pinned }}\`"
+            echo "- override existing: \`${{ steps.tags.outputs.override }}\`"
+            echo "- NOTEBOOK_IMAGE: \`${{ env.NOTEBOOK_IMAGE }}\`"
+            echo "- FEAST_VERSION: \`${{ env.FEAST_VERSION }}\`"
+            echo "- APPLICATIONS_NAMESPACE: \`${{ env.APPLICATIONS_NAMESPACE }}\`"
+            echo "- feast: \`${{ env.FEAST_REPO }}\` @ \`${{ env.FEAST_BRANCH }}\` (\`${{ env.feast_sha }}\`)"
+            echo "- module: \`${{ env.MODULE_REPO }}\` @ \`${{ env.MODULE_BRANCH }}\` (\`${{ env.module_sha }}\`)"
+            echo ""
+            echo "Run a tier (Jenkins Additional Args):"
+            echo '```'
+            echo "docker run --rm -e KUBECONFIG=/kubeconfig -v \"\$KUBECONFIG:/kubeconfig:ro\" \\"
+            echo "  ${{ steps.tags.outputs.combined }} -testTier=Smoke"
+            echo '```'
+            echo "FeatureStore is Smoke then Tier1. Tier1 is \`-testTier=Tier1\`."
+          } >> "$GITHUB_STEP_SUMMARY"
