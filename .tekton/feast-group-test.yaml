@@ -42,13 +42,14 @@ spec:
   params:
   - name: group-components
     value: '{ "odh-feast-operator-ci": "opendatahub/feast-operator", "odh-feature-server-ci": "opendatahub/feature-server" }'
+  # Temporary: point at odh-konflux-central#789 (S3 registry ITS) until it merges to main.
   pipelineRef:
     resolver: git
     params:
     - name: url
-      value: https://github.com/opendatahub-io/odh-konflux-central.git
+      value: https://github.com/Srihari1192/odh-konflux-central.git
     - name: revision
-      value: main
+      value: addFeastRegistryTestsrun
     - name: pathInRepo
       value: integration-tests/feast/pr-group-testing-pipeline.yaml
   taskRunTemplate:
